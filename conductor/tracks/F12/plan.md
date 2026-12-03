@@ -1,6 +1,6 @@
 # F12 Implementation Plan
 
-Bring the prototype in [`prototype/`](./prototype/README.md) into the library
+Bring the standalone prototype (not kept in the repository) into the library
 in three layers: check, relax, repair. Relax comes before repair because it
 has the guarantee and repair hands off to it. Tests come first in every phase
 (strict TDD, see `conductor/workflow.md`).

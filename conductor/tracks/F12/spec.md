@@ -17,7 +17,8 @@ This track adds three pieces to the library:
 3. a relaxation that restores the original triangle shapes without letting
    the layout flip or overlap again
 
-A prototype of all three lives in [`prototype/`](./prototype/README.md).
+All three were first built as a standalone prototype, which is not kept in
+the repository.
 
 ## Motivation
 Found in `w55_s00.obj`, a vc_render scroll segment with a 20514×7587 px
