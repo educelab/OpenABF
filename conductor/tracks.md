@@ -23,6 +23,7 @@ based on priority at the time of starting.
 | open | P7 | PackCharts shelf-wrap test and sqrt-area target width disagree on padding, causing premature wraps and narrow atlases (unblocked: PR #99 merged 2026-07-24) | [#104](https://github.com/educelab/OpenABF/issues/104) | 2026-07-24 | 2026-07-24 |
 | open | B8 | LSCM area-preserving rescale of flattening output | [#98](https://github.com/educelab/OpenABF/issues/98) | 2026-06-20 | 2026-06-20 |
 | open | B9 | No recoverable mapping from torn/parameterized mesh back to original input topology (insert_face rewind + split_path duplication) | [#100](https://github.com/educelab/OpenABF/issues/100) | 2026-06-20 | 2026-06-20 |
+| in progress | F12 | Detect and repair UV overlap (injectivity check, local repair, barrier relaxation) | [#105](https://github.com/educelab/OpenABF/issues/105) | 2026-11-30 | 2026-12-03 |
 
 ## Archived Tracks
 
