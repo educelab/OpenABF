@@ -25,6 +25,7 @@ set(EXAMPLE_FILES
     ${PROJECT_SOURCE_DIR}/examples/src/CloneMesh.cpp
     ${PROJECT_SOURCE_DIR}/examples/src/AlternativeSolvers.cpp
     ${PROJECT_SOURCE_DIR}/examples/src/BenchmarkFlattening.cpp
+    ${PROJECT_SOURCE_DIR}/examples/src/RepairOverlap.cpp
 )
 
 set(DOXYGEN_PROJECT_NAME "OpenABF")
