@@ -20,6 +20,7 @@ set(tests
     src/TestMeshMerge.cpp
     src/TestInjectivity.cpp
     src/TestBarrierRelaxation.cpp
+    src/TestOverlapRepair.cpp
 )
 
 foreach(src ${tests})
