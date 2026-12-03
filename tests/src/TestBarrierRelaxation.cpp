@@ -39,17 +39,6 @@ auto ShapeOf(const std::array<std::array<double, 3>, 3>& p) -> dd::FaceShape<dou
 
 auto SignedArea2(const Triangle& t) -> double { return dl::Orient(t[0], t[1], t[2]); }
 
-template <class MeshPtr>
-auto Positions(const MeshPtr& mesh)
-{
-    using T = typename std::remove_reference_t<decltype(*mesh)>::type;
-    std::vector<std::array<T, 2>> out;
-    for (const auto& v : mesh->vertices()) {
-        out.push_back({v->pos[0], v->pos[1]});
-    }
-    return out;
-}
-
 template <class A, class B>
 auto MaxDistance(const A& a, const B& b) -> double
 {
@@ -252,8 +241,7 @@ TEST(BarrierRelaxation, PatchEnergyGradientMatchesFiniteDifference)
     auto layout = dl::ExtractLayout(mesh);
     const auto lips = LipVertices(rows, cols, crackRow, crackLen);
     const auto isFree = dl::GrowPatch(layout, lips, 2);
-    const double eps = 0.5 * layout.chart_boundary_edges()[0];
-    dr::Problem<double> problem(layout, reference, isFree, {eps}, 1.0);
+    dr::Problem<double> problem(layout, reference, isFree, 0.5, 1.0);
     ASSERT_GT(problem.free_vertices().size(), lips.size());
     ASSERT_LT(problem.free_vertices().size(), layout.uv.size());
 
@@ -501,7 +489,7 @@ TEST(BarrierRelaxation, EdgeFadeMovesDistortionAwayFromPatchEdge)
     const auto lips = LipVertices(rows, cols, crackRow, crackLen);
     const auto layout = dl::ExtractLayout(mesh);
     const auto inPatch = dl::GrowPatch(layout, lips, rings);
-    const auto sign = layout.chart_orientations()[0];
+    const auto sign = layout.chart_sign[0];
 
     // Distortion of the faces that straddle the patch edge, and of the rest
     auto run = [&](double fade) {

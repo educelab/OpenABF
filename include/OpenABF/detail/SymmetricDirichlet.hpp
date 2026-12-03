@@ -44,21 +44,35 @@ struct ReferenceShapes {
 };
 
 /**
- * @brief Record the shape of every face from the mesh's current positions
+ * @brief Shape of a triangle from its two edges out of vertex 0
  *
- * Uses all position components, so it captures a flat layout and a 3D surface
- * equally. Only edge lengths and angles are kept.
- *
- * @param layoutOnly If true, use only `pos[0]`, `pos[1]`: the shapes of the
- * layout, whatever the remaining components hold
+ * @param l1sq Squared length of the edge to vertex 1
+ * @param d12 Dot product of the two edges
+ * @param l2sq Squared length of the edge to vertex 2
  */
-template <class MeshPtr>
-auto CaptureReferenceShapes(const MeshPtr& mesh, bool layoutOnly = false)
+template <typename T>
+auto ShapeFromEdges(T l1sq, T d12, T l2sq) -> FaceShape<T>
+{
+    FaceShape<T> s;
+    s.x1 = std::sqrt(l1sq);
+    if (s.x1 > T(0)) {
+        s.x2[0] = d12 / s.x1;
+        s.x2[1] = std::sqrt(std::max(T(0), l2sq - s.x2[0] * s.x2[0]));
+    }
+    s.area = s.x1 * s.x2[1] / T(2);
+    const auto tol = T(64) * std::numeric_limits<T>::epsilon() * (l1sq + l2sq);
+    s.valid = s.x1 * s.x2[1] > tol;
+    if (s.valid) {
+        s.inv = {T(1) / s.x1, -s.x2[0] / (s.x1 * s.x2[1]), T(0), T(1) / s.x2[1]};
+    }
+    return s;
+}
+
+/** Shape of every face, with edges measured by the given inner product */
+template <class MeshPtr, class Inner>
+auto CaptureShapes(const MeshPtr& mesh, Inner&& inner)
 {
     using T = typename std::remove_reference_t<decltype(*mesh)>::type;
-    auto inner = [&](const auto& a, const auto& b) -> T {
-        return layoutOnly ? a[0] * b[0] + a[1] * b[1] : dot(a, b);
-    };
     ReferenceShapes<T> out;
     out.faces.reserve(mesh->num_faces());
     for (const auto& f : mesh->faces()) {
@@ -66,23 +80,53 @@ auto CaptureReferenceShapes(const MeshPtr& mesh, bool layoutOnly = false)
         const auto& p0 = e0->vertex->pos;
         const auto e1 = e0->next->vertex->pos - p0;
         const auto e2 = e0->next->next->vertex->pos - p0;
-        const auto l1sq = inner(e1, e1);
-        const auto l2sq = inner(e2, e2);
-        FaceShape<T> s;
-        s.x1 = std::sqrt(l1sq);
-        if (s.x1 > T(0)) {
-            s.x2[0] = inner(e1, e2) / s.x1;
-            s.x2[1] = std::sqrt(std::max(T(0), l2sq - s.x2[0] * s.x2[0]));
-        }
-        s.area = s.x1 * s.x2[1] / T(2);
-        const auto tol = T(64) * std::numeric_limits<T>::epsilon() * (l1sq + l2sq);
-        s.valid = s.x1 * s.x2[1] > tol;
-        if (s.valid) {
-            s.inv = {T(1) / s.x1, -s.x2[0] / (s.x1 * s.x2[1]), T(0), T(1) / s.x2[1]};
-        }
-        out.faces.push_back(s);
+        out.faces.push_back(ShapeFromEdges<T>(inner(e1, e1), inner(e1, e2), inner(e2, e2)));
     }
     return out;
+}
+
+/**
+ * @brief Record the shape of every face from the mesh's current positions
+ *
+ * Uses all position components, so it captures a flat layout and a 3D surface
+ * equally. Only edge lengths and angles are kept.
+ */
+template <class MeshPtr>
+auto CaptureReferenceShapes(const MeshPtr& mesh)
+{
+    return CaptureShapes(mesh, [](const auto& a, const auto& b) { return dot(a, b); });
+}
+
+/**
+ * @brief Record the shape of every face of the layout in `pos[0]`, `pos[1]`,
+ * whatever the remaining components hold
+ */
+template <class MeshPtr>
+auto CaptureLayoutShapes(const MeshPtr& mesh)
+{
+    return CaptureShapes(mesh,
+                         [](const auto& a, const auto& b) { return a[0] * b[0] + a[1] * b[1]; });
+}
+
+/**
+ * @brief Cotangent of each corner of a reference shape
+ *
+ * Clamped so thin or obtuse triangles can't make a Laplacian built from them
+ * indefinite. All ones for an invalid shape.
+ */
+template <typename T>
+auto CotangentWeights(const FaceShape<T>& shape) -> std::array<T, 3>
+{
+    const std::array<std::array<T, 2>, 3> x{{{T(0), T(0)}, {shape.x1, T(0)}, shape.x2}};
+    std::array<T, 3> cot{T(1), T(1), T(1)};
+    for (std::size_t k = 0; shape.valid and k < 3; ++k) {
+        const std::array<T, 2> a{x[(k + 1) % 3][0] - x[k][0], x[(k + 1) % 3][1] - x[k][1]};
+        const std::array<T, 2> b{x[(k + 2) % 3][0] - x[k][0], x[(k + 2) % 3][1] - x[k][1]};
+        const auto cross = std::abs(a[0] * b[1] - a[1] * b[0]);
+        const auto dot = a[0] * b[0] + a[1] * b[1];
+        cot[k] = std::clamp(dot / std::max(cross, std::numeric_limits<T>::min()), T(1e-3), T(1e2));
+    }
+    return cot;
 }
 
 /**

@@ -48,17 +48,6 @@ auto OverlappingCrackWith(bool mirror, double scale = 1.0) -> Mesh::Pointer
     return mesh;
 }
 
-template <class MeshPtr>
-auto Positions(const MeshPtr& mesh)
-{
-    using T = typename std::remove_reference_t<decltype(*mesh)>::type;
-    std::vector<std::array<T, 2>> out;
-    for (const auto& v : mesh->vertices()) {
-        out.push_back({v->pos[0], v->pos[1]});
-    }
-    return out;
-}
-
 /** Largest change of any corner angle between two layouts, in degrees */
 template <class A, class MeshPtr>
 auto MaxAngleChange(const A& before, const MeshPtr& mesh) -> double
@@ -81,7 +70,7 @@ auto MaxAngleChange(const A& before, const MeshPtr& mesh) -> double
                                              angle(before[o], before[a], before[b])));
         }
     }
-    return worst * 180.0 / 3.14159265358979323846;
+    return OpenABF::to_degrees<double>(worst);
 }
 }  // namespace
 

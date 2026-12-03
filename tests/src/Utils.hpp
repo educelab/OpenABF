@@ -205,7 +205,7 @@ auto ConstructBentStrip(std::size_t rows, std::size_t cols, T sweepDegrees, T in
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::size_t c = 0; c < cols; ++c) {
             T radius = innerRadius + T(r);
-            T theta = sweepDegrees * PI<T> / T(180) * T(c) / T(cols - 1);
+            T theta = to_radians<T>(sweepDegrees) * T(c) / T(cols - 1);
             auto& pos = mesh->vertex(r * cols + c)->pos;
             pos[0] = radius * std::cos(theta);
             pos[1] = radius * std::sin(theta);
@@ -273,6 +273,18 @@ auto AppendGrid(const MeshPtr& mesh, std::size_t n, float x0, float y0, bool mir
     }
     mesh->insert_faces(faces);
     return first;
+}
+
+/** UV position (`pos[0]`, `pos[1]`) of every vertex */
+template <class MeshPtr>
+auto Positions(const MeshPtr& mesh)
+{
+    using T = typename std::remove_reference_t<decltype(*mesh)>::type;
+    std::vector<std::array<T, 2>> out;
+    for (const auto& v : mesh->vertices()) {
+        out.push_back({v->pos[0], v->pos[1]});
+    }
+    return out;
 }
 
 }  // namespace OpenABF::tests

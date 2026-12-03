@@ -82,10 +82,9 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
     result.num_boundary_loops = layout.num_loops();
 
     // Faces, each judged against the winding of its own chart
-    const auto winding = layout.chart_orientations();
     for (std::size_t f = 0; f < layout.faces.size(); ++f) {
         const auto& t = layout.faces[f];
-        const auto area = winding[layout.face_chart(f)] * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
+        const auto area = layout.sign(f) * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
         if (not std::isfinite(area) or area == T(0)) {
             result.degenerate_faces.push_back(f);
         } else if (area < T(0)) {
@@ -113,7 +112,7 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
             area += a[0] * b[1] - b[0] * a[1];
         }
         const auto chart = layout.segments[layout.loop_start[l]].chart;
-        area *= -winding[chart];
+        area *= -layout.chart_sign[chart];
         if (not(area > T(0))) {
             continue;
         }

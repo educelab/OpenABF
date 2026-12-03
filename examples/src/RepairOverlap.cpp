@@ -60,7 +60,7 @@ auto MaxAngleChange(const std::array<UV, 3>& a, const std::array<UV, 3>& b) -> T
     for (std::size_t k = 0; k < 3; ++k) {
         worst = std::max(worst, std::abs(angle(a, k) - angle(b, k)));
     }
-    return worst * T(180) / OpenABF::PI<T>;
+    return OpenABF::to_degrees<T>(worst);
 }
 }  // namespace
 
