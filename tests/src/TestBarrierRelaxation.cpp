@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -389,6 +390,50 @@ TEST(BarrierRelaxation, CrackNeverCrossesOrFlips)
     }
 }
 
+// With nothing fixed in the way the leftover distortion spreads evenly and
+// stops dead at the patch edge. The fade moves it away from the edge.
+TEST(BarrierRelaxation, EdgeFadeMovesDistortionAwayFromPatchEdge)
+{
+    const std::size_t rows{20}, cols{20}, crackRow{10}, crackLen{8}, rings{6};
+    auto mesh = ConstructCrackedGrid<Mesh>(rows, cols, crackRow, crackLen);
+    SetCrackGap(mesh, rows, cols, crackRow,
+                std::vector<double>{0.2, 0.2, -0.3, -0.3, -0.3, -0.3, 0.2, 0.2});
+    const auto reference = CaptureReferenceShapes(mesh);
+    SetCrackGap(mesh, rows, cols, crackRow, std::vector<double>(crackLen, 0.1));
+    const auto lips = LipVertices(rows, cols, crackRow, crackLen);
+    const auto layout = dl::ExtractLayout(mesh);
+    const auto inPatch = dl::GrowPatch(layout, lips, rings);
+    const auto sign = layout.orientation();
+
+    // Distortion of the faces that straddle the patch edge, and of the rest
+    auto run = [&](double fade) {
+        auto m = mesh->clone();
+        BarrierRelaxation<double> relax;
+        relax.set_rings(rings);
+        relax.set_edge_fade(fade);
+        relax.compute(m, reference, lips);
+        EXPECT_TRUE(CheckInjectivity(m).is_injective());
+        const auto uv = Positions(m);
+        double edge{0}, inside{0};
+        for (std::size_t f = 0; f < layout.faces.size(); ++f) {
+            const auto& t = layout.faces[f];
+            const auto free = inPatch[t[0]] + inPatch[t[1]] + inPatch[t[2]];
+            if (free == 0) {
+                continue;
+            }
+            const auto e = dd::SymmetricDirichlet(reference.faces[f],
+                                                  Triangle{uv[t[0]], uv[t[1]], uv[t[2]]}, sign);
+            (free < 3 ? edge : inside) += e;
+        }
+        return std::pair{edge, inside};
+    };
+    const auto [plainEdge, plainInside] = run(0.0);
+    const auto [fadedEdge, fadedInside] = run(2.0);
+    ASSERT_GT(plainEdge, 0.0);
+    EXPECT_LT(fadedEdge, 0.25 * plainEdge);
+    EXPECT_GT(fadedInside, plainInside);
+}
+
 TEST(BarrierRelaxation, RejectsOverlappingStart)
 {
     const std::size_t rows{8}, cols{8}, crackRow{4}, crackLen{6};
@@ -420,6 +465,7 @@ TEST(BarrierRelaxation, RejectsBadArguments)
     EXPECT_THROW(relax.compute(mesh, reference, {1000}), std::invalid_argument);
     EXPECT_THROW(relax.set_barrier_width(0.0), std::invalid_argument);
     EXPECT_THROW(relax.set_barrier_stiffness(-1.0), std::invalid_argument);
+    EXPECT_THROW(relax.set_edge_fade(-1.0), std::invalid_argument);
 }
 
 TEST(BarrierRelaxation, NoSeedsIsNoOp)

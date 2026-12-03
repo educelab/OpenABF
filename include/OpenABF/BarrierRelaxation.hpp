@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <Eigen/SparseCholesky>
@@ -124,15 +125,17 @@ public:
      * @param isFree Per vertex, non-zero if the vertex may move
      * @param eps Barrier width
      * @param kappa Barrier stiffness
+     * @param stiffness Optional extra distortion weight per face
      */
     Problem(const layout::Layout<T>& layout, const ReferenceShapes<T>& reference,
-            const std::vector<char>& isFree, T eps, T kappa)
+            const std::vector<char>& isFree, T eps, T kappa, std::vector<T> stiffness = {})
         : layout_{layout}
         , reference_{reference}
         , eps_{eps}
         , kappa_{kappa}
         , sign_{layout.orientation()}
         , free_index_(layout.uv.size(), layout::kNone)
+        , stiffness_{std::move(stiffness)}
     {
         for (std::size_t v = 0; v < isFree.size(); ++v) {
             if (isFree[v]) {
@@ -252,7 +255,7 @@ public:
                 continue;
             }
             const auto& t = layout_.faces[f];
-            const auto w = shape.area / mean_area_;
+            const auto w = stiffness(f) * shape.area / mean_area_;
             const auto e = distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
                                                           sign_, grad ? &g : nullptr);
             if (e == inf) {
@@ -348,8 +351,9 @@ public:
                 const auto& b = x[(k + 2) % 3];
                 const auto cross = std::abs(layout::Orient(o, a, b));
                 const auto dot = (a[0] - o[0]) * (b[0] - o[0]) + (a[1] - o[1]) * (b[1] - o[1]);
-                const auto w =
+                const auto cot =
                     shape.valid ? std::clamp(dot / std::max(cross, kTiny), T(1e-3), T(1e2)) : T(1);
+                const auto w = stiffness(f) * cot;
                 const std::array<std::size_t, 2> edge{t[(k + 1) % 3], t[(k + 2) % 3]};
                 for (std::size_t side = 0; side < 2; ++side) {
                     const auto i = free_index_[edge[side]];
@@ -381,20 +385,42 @@ public:
     }
 
 private:
+    /** Floor for a denominator */
     static constexpr T kTiny = std::numeric_limits<T>::min();
 
+    /** Extra distortion weight of a face */
+    [[nodiscard]] auto stiffness(std::size_t f) const -> T
+    {
+        return stiffness_.empty() ? T(1) : stiffness_[f];
+    }
+
+    /** The layout's topology and boundary */
     const layout::Layout<T>& layout_;
+    /** Target shape per face */
     const ReferenceShapes<T>& reference_;
+    /** Barrier width */
     T eps_;
+    /** Barrier stiffness */
     T kappa_;
+    /** Winding of the layout */
     T sign_;
+    /** Mean reference area of the patch faces */
     T mean_area_{1};
+    /** Vertices that may move */
     std::vector<std::size_t> free_;
+    /** Per vertex: its position in free_, or kNone */
     std::vector<std::size_t> free_index_;
+    /** Faces with a free vertex */
     std::vector<std::size_t> faces_;
+    /** Boundary segments touching those faces */
     std::vector<std::size_t> segments_;
+    /** End vertices of those segments */
     std::vector<std::size_t> boundary_vertices_;
+    /** Optional extra distortion weight per face */
+    std::vector<T> stiffness_;
+    /** Distortion part of the last energy() call */
     mutable T last_distortion_{0};
+    /** Barrier part of the last energy() call */
     mutable T last_barrier_{0};
 };
 
@@ -456,7 +482,8 @@ public:
      * @brief Set the patch size, in edges from the seed vertices
      *
      * A vertex is free to move if it is fewer than `rings` edges from a seed.
-     * Larger patches spread the remaining distortion more thinly.
+     * Larger patches spread the remaining distortion more thinly but take
+     * longer. The default is 60.
      */
     void set_rings(std::size_t rings) { rings_ = rings; }
     /** @brief Patch size, in edges from the seed vertices */
@@ -467,7 +494,9 @@ public:
      * as a fraction of the layout's mean boundary edge length
      *
      * Parts of the boundary closer than this are pushed apart, so a crack
-     * whose sides nearly touch is opened to roughly this width.
+     * whose sides nearly touch ends up open by somewhat more than half this
+     * width. Smaller values leave a thinner slit but take more steps. The
+     * default is 0.25.
      *
      * @throws std::invalid_argument if not positive
      */
@@ -495,6 +524,28 @@ public:
     }
     /** @brief Weight of the barrier relative to the distortion energy */
     [[nodiscard]] auto barrier_stiffness() const -> T { return barrier_stiffness_; }
+
+    /**
+     * @brief Set how strongly the patch stiffens toward its edge
+     *
+     * A face's distortion weight is multiplied by (1 - t)^-fade, where t runs
+     * from 0 at the seeds to 1 at the edge of the patch. With 0 every face
+     * weighs the same, and the distortion left over ends abruptly at the
+     * patch edge, which can show as a faint seam. Higher values move it
+     * toward the middle of the patch so it tapers off before the edge. The
+     * default is 1. Has no effect when the whole layout is relaxed.
+     *
+     * @throws std::invalid_argument if negative
+     */
+    void set_edge_fade(T fade)
+    {
+        if (not(fade >= T(0))) {
+            throw std::invalid_argument("Edge fade must not be negative");
+        }
+        edge_fade_ = fade;
+    }
+    /** @brief Exponent of the stiffening toward the patch edge */
+    [[nodiscard]] auto edge_fade() const -> T { return edge_fade_; }
 
     /** @brief Set the maximum number of descent steps */
     void set_max_iterations(std::size_t iterations) { max_iterations_ = iterations; }
@@ -548,15 +599,21 @@ public:
         return run(mesh, reference, &seeds);
     }
 
-    /** @copydoc compute(const typename Mesh::Pointer&, const Reference&) const */
+    /**
+     * @brief Relax the whole layout with default settings
+     *
+     * See compute() for the arguments and exceptions.
+     */
     static auto Compute(const typename Mesh::Pointer& mesh, const Reference& reference) -> Result
     {
         return BarrierRelaxation().compute(mesh, reference);
     }
 
     /**
-     * @copydoc compute(const typename Mesh::Pointer&, const Reference&,
-     * const std::vector<std::size_t>&) const
+     * @brief Relax the patch around a set of seed vertices with default
+     * settings
+     *
+     * See compute() for the arguments and exceptions.
      */
     static auto Compute(const typename Mesh::Pointer& mesh, const Reference& reference,
                         const std::vector<std::size_t>& seeds) -> Result
@@ -565,6 +622,7 @@ public:
     }
 
 private:
+    /** Relax the patch around `seeds`, or the whole layout if null */
     auto run(const typename Mesh::Pointer& mesh, const Reference& reference,
              const std::vector<std::size_t>* seeds) const -> Result
     {
@@ -576,10 +634,29 @@ private:
             throw std::invalid_argument("Reference shapes do not match the mesh's faces");
         }
         const auto layout = dl::ExtractLayout(mesh);
-        const auto isFree =
-            seeds ? dl::GrowPatch(layout, *seeds, rings_) : std::vector<char>(layout.uv.size(), 1);
+        std::vector<char> isFree(layout.uv.size(), 1);
+        std::vector<T> stiffness;
+        if (seeds) {
+            const auto dist = dl::PatchDistance(dl::BuildAdjacency(layout), *seeds, rings_);
+            for (std::size_t v = 0; v < dist.size(); ++v) {
+                isFree[v] = dist[v] != dl::kNone ? 1 : 0;
+            }
+            if (edge_fade_ > T(0) and rings_ > 0) {
+                // A face is as far out as its farthest vertex
+                stiffness.assign(layout.faces.size(), T(1));
+                for (std::size_t f = 0; f < layout.faces.size(); ++f) {
+                    std::size_t far{0};
+                    for (auto v : layout.faces[f]) {
+                        far = std::max(far, std::min(dist[v], rings_));
+                    }
+                    const auto t = std::min(T(far) / T(rings_), T(1) - T(0.5) / T(rings_));
+                    stiffness[f] = std::pow(T(1) - t, -edge_fade_);
+                }
+            }
+        }
         const auto eps = barrier_width_ * layout.mean_boundary_edge();
-        const Problem problem(layout, reference, isFree, eps, barrier_stiffness_);
+        const Problem problem(layout, reference, isFree, eps, barrier_stiffness_,
+                              std::move(stiffness));
         const auto& free = problem.free_vertices();
         Result result;
         if (free.empty() or not(eps > T(0))) {
@@ -651,15 +728,26 @@ private:
         return result;
     }
 
+    /** Directional derivative above which the layout counts as converged */
     static constexpr T kMinSlope = T(1e-12);
+    /** Sufficient-decrease constant of the line search */
     static constexpr T kArmijo = T(1e-4);
+    /** Most step halvings per line search */
     static constexpr int kMaxBacktracks = 40;
 
+    /** Patch size, in edges from the seeds */
     std::size_t rings_{60};
-    T barrier_width_{T(0.5)};
+    /** Barrier width, in mean boundary edges */
+    T barrier_width_{T(0.25)};
+    /** Barrier weight */
     T barrier_stiffness_{T(1)};
+    /** Exponent of the stiffening toward the patch edge */
+    T edge_fade_{T(1)};
+    /** Most descent steps */
     std::size_t max_iterations_{3000};
+    /** Consecutive low-progress steps that end the run */
     std::size_t stall_iterations_{20};
+    /** Relative energy decrease that counts as progress */
     T tolerance_{T(1e-7)};
 };
 

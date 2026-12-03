@@ -282,11 +282,13 @@ public:
     }
 
 private:
+    /** Cell coordinate of x along an axis */
     [[nodiscard]] auto cell_of(T x, int axis) const -> std::int64_t
     {
         return static_cast<std::int64_t>(std::floor((x - min_[axis]) / cell_));
     }
 
+    /** Hash key of a cell */
     static auto key(std::int64_t x, std::int64_t y) -> std::uint64_t
     {
         return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
@@ -317,9 +319,13 @@ private:
         }
     }
 
+    /** Lower corner of the stored segments */
     Point<T> min_{std::numeric_limits<T>::max(), std::numeric_limits<T>::max()};
+    /** Cell width */
     T cell_;
+    /** Slack added when deciding which cells a segment touches */
     T pad_{0};
+    /** Segment indices per occupied cell */
     std::unordered_map<std::uint64_t, std::vector<std::size_t>> cells_;
 };
 
@@ -507,14 +513,15 @@ auto BuildAdjacency(const Layout<T>& layout) -> Adjacency
 }
 
 /**
- * @brief Flag the vertices fewer than `rings` edges away from a seed
+ * @brief Edge distance from each vertex to its nearest seed
  *
- * With rings == 1 only the seeds are flagged.
+ * Only vertices fewer than `rings` edges from a seed get a distance. The
+ * rest are kNone.
  *
  * @throws std::invalid_argument if a seed is not a vertex index
  */
-inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seeds,
-                      std::size_t rings) -> std::vector<char>
+inline auto PatchDistance(const Adjacency& adj, const std::vector<std::size_t>& seeds,
+                          std::size_t rings) -> std::vector<std::size_t>
 {
     const auto nv = adj.neighbor_start.size() - 1;
     std::vector<std::size_t> dist(nv, kNone);
@@ -528,13 +535,11 @@ inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seed
             queue.push_back(s);
         }
     }
-    std::vector<char> inPatch(nv, 0);
     for (std::size_t head = 0; head < queue.size(); ++head) {
         const auto v = queue[head];
-        if (dist[v] >= rings) {
-            break;
+        if (dist[v] + 1 >= rings) {
+            continue;
         }
-        inPatch[v] = 1;
         for (auto i = adj.neighbor_start[v]; i < adj.neighbor_start[v + 1]; ++i) {
             const auto w = adj.neighbors[i];
             if (dist[w] == kNone) {
@@ -542,6 +547,27 @@ inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seed
                 queue.push_back(w);
             }
         }
+    }
+    if (rings == 0) {
+        dist.assign(nv, kNone);
+    }
+    return dist;
+}
+
+/**
+ * @brief Flag the vertices fewer than `rings` edges away from a seed
+ *
+ * With rings == 1 only the seeds are flagged.
+ *
+ * @throws std::invalid_argument if a seed is not a vertex index
+ */
+inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seeds,
+                      std::size_t rings) -> std::vector<char>
+{
+    const auto dist = PatchDistance(adj, seeds, rings);
+    std::vector<char> inPatch(dist.size(), 0);
+    for (std::size_t v = 0; v < dist.size(); ++v) {
+        inPatch[v] = dist[v] != kNone ? 1 : 0;
     }
     return inPatch;
 }

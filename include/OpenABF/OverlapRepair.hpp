@@ -189,18 +189,25 @@ public:
         return run(mesh, reference);
     }
 
-    /** @copydoc compute(const typename Mesh::Pointer&) const */
+    /**
+     * @brief Repair the overlaps in a flattened mesh with default settings
+     *
+     * See compute() for the exceptions.
+     */
     static auto Compute(const typename Mesh::Pointer& mesh) -> RepairResult
     {
         return OverlapRepair().compute(mesh);
     }
 
 private:
+    /** 2D point */
     using Point = detail::layout::Point<T>;
 
     /** A line a vertex must stay behind: (uv - origin) . normal >= margin / 2 */
     struct Plane {
+        /** A point on the line */
         Point origin;
+        /** Unit normal, pointing to the allowed side */
         Point normal;
         /** Set once the constraint has been violated; it then stays enforced */
         bool sticky{false};
@@ -208,14 +215,19 @@ private:
 
     /** The part of the mesh that may move, and its ARAP weights */
     struct Patch {
+        /** Vertices that may move */
         std::vector<std::size_t> free;
+        /** Per vertex: its position in `free`, or kNone */
         std::vector<std::size_t> free_index;
+        /** Faces with a free vertex */
         std::vector<std::size_t> faces;
         /** Per patch face: cotangent weight of the edge opposite each corner */
         std::vector<std::array<T, 3>> cot;
     };
 
+    /** a - b */
     static auto sub(const Point& a, const Point& b) -> Point { return {a[0] - b[0], a[1] - b[1]}; }
+    /** Dot product */
     static auto dot(const Point& a, const Point& b) -> T { return a[0] * b[0] + a[1] * b[1]; }
 
     /** Closest point to p on segment ab */
@@ -234,6 +246,7 @@ private:
         return {Point{T(0), T(0)}, Point{s.x1, T(0)}, Point{s.x2[0], sign * s.x2[1]}};
     }
 
+    /** Run the repair against the given reference shapes */
     auto run(const typename Mesh::Pointer& mesh, const Reference& reference) const -> RepairResult
     {
         namespace dl = detail::layout;
@@ -534,6 +547,7 @@ private:
         }
     }
 
+    /** Collect the vertices within `rings_` of the seeds and their faces */
     auto build_patch(const detail::layout::Layout<T>& layout, const detail::layout::Adjacency& adj,
                      const Reference& reference, const std::vector<std::size_t>& seeds) const
         -> Patch
@@ -686,10 +700,15 @@ private:
     /** Local/global iterations per repair iteration */
     static constexpr int kInnerIterations = 5;
 
+    /** Patch size, in edges from the constrained vertices */
     std::size_t rings_{40};
+    /** Gap to open, in mean boundary edges */
     T margin_{T(0.5)};
+    /** Constraint weight */
     T weight_{T(10)};
+    /** Search distance for the facing side, in mean boundary edges */
     T search_radius_{T(10)};
+    /** Most repair iterations */
     std::size_t max_iterations_{300};
 };
 
@@ -742,9 +761,8 @@ auto RepairOverlaps(const typename MeshType::Pointer& mesh,
  * @brief Repair the overlaps in a flattened mesh with default settings, then
  * relax the repaired region
  *
- * @copydetails RepairOverlaps(const typename MeshType::Pointer&,
- * const OverlapRepair<T, MeshType, RepairSolver>&,
- * const BarrierRelaxation<T, MeshType, RelaxSolver>&)
+ * Same as the three-argument overload with a default-constructed
+ * OverlapRepair and BarrierRelaxation.
  */
 template <class MeshPtr>
 auto RepairOverlaps(const MeshPtr& mesh)
