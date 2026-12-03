@@ -27,3 +27,6 @@ target_link_libraries(openabf_example_benchmark OpenABF::OpenABF)
 if(OpenMP_FOUND)
     target_link_libraries(openabf_example_benchmark OpenMP::OpenMP_CXX)
 endif()
+
+add_executable(openabf_example_repair_overlap src/RepairOverlap.cpp)
+target_link_libraries(openabf_example_repair_overlap OpenABF::OpenABF)

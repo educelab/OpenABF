@@ -31,6 +31,9 @@ if(OPENABF_MULTIHEADER)
         include/OpenABF/AngleBasedLSCM.hpp
         include/OpenABF/ChartPacking.hpp
         include/OpenABF/MeshMerge.hpp
+        include/OpenABF/Injectivity.hpp
+        include/OpenABF/BarrierRelaxation.hpp
+        include/OpenABF/OverlapRepair.hpp
         include/OpenABF/Math.hpp
         include/OpenABF/Vec.hpp
         include/OpenABF/MeshIO.hpp

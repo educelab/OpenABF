@@ -84,6 +84,35 @@ a single-level LSCM solve with no hierarchy overhead.
 `SparseLU`. For very small meshes or debugging, you can pass `SparseLU` explicitly
 as the `Solver` template parameter.
 
+### Detecting and repairing overlap
+
+ABF++ and LSCM can produce a layout in which every triangle is the right way
+round but two parts of the chart lie on top of each other, typically the two
+sides of a crack. `CheckInjectivity` reports this, and `RepairOverlaps` pulls
+the overlapping region apart, then relaxes it back toward its original
+triangle shapes:
+
+```c++
+ABF::Compute(mesh);
+LSCM::Compute(mesh);
+
+auto check = OpenABF::CheckInjectivity(mesh);
+if (not check.crossings.empty()) {
+    auto result = OpenABF::RepairOverlaps(mesh);
+    if (not result.success()) {
+        // The mesh is unchanged. Consider cutting the chart instead.
+    }
+}
+```
+
+Only a patch around the overlap moves. The repair step is a heuristic and
+reports when it fails rather than returning an overlapping layout. Use
+`OverlapRepair` and `BarrierRelaxation` directly to configure the two steps.
+
+> [!NOTE]
+> Distances are measured in the layout's own units. If your UVs are normalized
+to a texture that isn't square, scale them to pixels before repairing.
+
 ## Documentation
 Visit our full library documentation [here](https://educelab.github.io/OpenABF/).
 
@@ -236,4 +265,7 @@ following publications:
 * Bruno Lévy, Sylvain Petitjean, Nicolas Ray, and Jérome Maillot. Least squares conformal maps for automatic texture atlas generation. _ACM Transactions on Graphics (TOG)_, 21(3):362–371, 2002.
 * Nicolas Ray and Bruno Lévy. Hierarchical least squares conformal map. In _11th Pacific Conference on Computer Graphics and Applications (PG 2003)_, pages 263–270. IEEE, 2003.
 * Alla Sheffer, Bruno Lévy, Maxim Mogilnitsky, and Alexander Bogomyakov. Abf++: fast and robust angle based flattening. _ACM Transactions on Graphics (TOG)_, 24(2):311–330, 2005.
+* Ligang Liu, Lei Zhang, Yin Xu, Craig Gotsman, and Steven J. Gortler. A local/global approach to mesh parameterization. _Computer Graphics Forum_, 27(5):1495–1504, 2008.
+* Jason Smith and Scott Schaefer. Bijective parameterization with free boundaries. _ACM Transactions on Graphics (TOG)_, 34(4):70:1–70:9, 2015.
+* Minchen Li, Zachary Ferguson, Teseo Schneider, Timothy Langlois, Denis Zorin, Daniele Panozzo, Chenfanfu Jiang, and Danny M. Kaufman. Incremental potential contact: intersection- and inversion-free, large-deformation dynamics. _ACM Transactions on Graphics (TOG)_, 39(4):49:1–49:20, 2020.
 * S. Marschner, P. Shirley, M. Ashikhmin, M. Gleicher, N. Hoffman, G. Johnson, T. Munzner, E. Reinhard, W.B. Thompson, P. Willemsen, and B. Wyvill. _Fundamentals of computer graphics._ 4th edition, 2015.

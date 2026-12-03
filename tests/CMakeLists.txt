@@ -18,6 +18,9 @@ set(tests
     src/TestMeshIO.cpp
     src/TestChartPacking.cpp
     src/TestMeshMerge.cpp
+    src/TestInjectivity.cpp
+    src/TestBarrierRelaxation.cpp
+    src/TestOverlapRepair.cpp
 )
 
 foreach(src ${tests})
