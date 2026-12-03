@@ -35,6 +35,7 @@ limitations under the License.
 
 #include "OpenABF/Injectivity.hpp"
 #include "OpenABF/BarrierRelaxation.hpp"
+#include "OpenABF/OverlapRepair.hpp"
 
 #include "OpenABF/MeshIO.hpp"
 // clang-format on
