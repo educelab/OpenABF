@@ -212,8 +212,8 @@ faces that straddle the patch edge.
   and ε = 0.25h looks the same as 0.5h apart from the thinner slit.
 
 ### Final w55_s00 result (5.3)
-`openabf_example_repair_overlap w55_s00.obj out.obj 20514 7587`, Release
-build, library defaults (2.89M vertices, 5.77M faces):
+`openabf_example_repair_overlap` on the layout scaled to texture pixels
+(20514 x 7587), Release build, library defaults (2.89M vertices, 5.77M faces):
 
 | Stage | Crossings | Flipped | Faces >5° / >15° / >30° | Worst | Max move |
 |---|---|---|---|---|---|

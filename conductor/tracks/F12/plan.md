@@ -86,8 +86,8 @@ has the guarantee and repair hands off to it. Tests come first in every phase
 - [x] 5.1 Add a convenience function that runs check, then repair, then relax
           on the region that moved
 - [x] 5.2 Add an example program, e.g. `examples/src/RepairOverlap.cpp`. It
-          reads an OBJ, optionally takes a texture size for normalized UVs,
-          and prints check results before and after
+          reads a flattened mesh with `ReadMesh`, prints check results
+          before and after, and writes the repaired mesh with `WriteMesh`
 - [x] 5.3 Run the example on w55_s00 and confirm it matches the prototype
           results. Record the timing in a Release build
 - [x] 5.4 Add Doxygen comments, `docs/citations.bib` entries, and the new
