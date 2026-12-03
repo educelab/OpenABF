@@ -5489,6 +5489,7 @@ auto MergeMeshes(const std::vector<std::shared_ptr<MeshType>>& meshes) -> Merged
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -5941,6 +5942,99 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     return hits;
 }
 
+/** @brief Vertex-to-vertex and vertex-to-face adjacency in compressed rows */
+struct Adjacency {
+    /** Row offsets into `neighbors`, one per vertex plus an end marker */
+    std::vector<std::size_t> neighbor_start;
+    /** Neighbouring vertices. A neighbour can appear more than once. */
+    std::vector<std::size_t> neighbors;
+    /** Row offsets into `faces`, one per vertex plus an end marker */
+    std::vector<std::size_t> face_start;
+    /** Faces around each vertex */
+    std::vector<std::size_t> faces;
+};
+
+/** @brief Build the vertex adjacency of a layout */
+template <typename T>
+auto BuildAdjacency(const Layout<T>& layout) -> Adjacency
+{
+    const auto nv = layout.uv.size();
+    Adjacency adj;
+    adj.neighbor_start.assign(nv + 1, 0);
+    adj.face_start.assign(nv + 1, 0);
+    for (const auto& t : layout.faces) {
+        for (auto v : t) {
+            adj.neighbor_start[v + 1] += 2;
+            adj.face_start[v + 1] += 1;
+        }
+    }
+    for (std::size_t v = 0; v < nv; ++v) {
+        adj.neighbor_start[v + 1] += adj.neighbor_start[v];
+        adj.face_start[v + 1] += adj.face_start[v];
+    }
+    adj.neighbors.resize(adj.neighbor_start[nv]);
+    adj.faces.resize(adj.face_start[nv]);
+    auto nextNeighbor = adj.neighbor_start;
+    auto nextFace = adj.face_start;
+    for (std::size_t f = 0; f < layout.faces.size(); ++f) {
+        const auto& t = layout.faces[f];
+        for (std::size_t k = 0; k < 3; ++k) {
+            adj.neighbors[nextNeighbor[t[k]]++] = t[(k + 1) % 3];
+            adj.neighbors[nextNeighbor[t[k]]++] = t[(k + 2) % 3];
+            adj.faces[nextFace[t[k]]++] = f;
+        }
+    }
+    return adj;
+}
+
+/**
+ * @brief Flag the vertices fewer than `rings` edges away from a seed
+ *
+ * With rings == 1 only the seeds are flagged.
+ *
+ * @throws std::invalid_argument if a seed is not a vertex index
+ */
+inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seeds,
+                      std::size_t rings) -> std::vector<char>
+{
+    const auto nv = adj.neighbor_start.size() - 1;
+    std::vector<std::size_t> dist(nv, kNone);
+    std::vector<std::size_t> queue;
+    for (auto s : seeds) {
+        if (s >= nv) {
+            throw std::invalid_argument("Seed vertex index out of range");
+        }
+        if (dist[s] == kNone) {
+            dist[s] = 0;
+            queue.push_back(s);
+        }
+    }
+    std::vector<char> inPatch(nv, 0);
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const auto v = queue[head];
+        if (dist[v] >= rings) {
+            break;
+        }
+        inPatch[v] = 1;
+        for (auto i = adj.neighbor_start[v]; i < adj.neighbor_start[v + 1]; ++i) {
+            const auto w = adj.neighbors[i];
+            if (dist[w] == kNone) {
+                dist[w] = dist[v] + 1;
+                queue.push_back(w);
+            }
+        }
+    }
+    return inPatch;
+}
+
+/** @copydoc GrowPatch(const Adjacency&, const std::vector<std::size_t>&, std::size_t) */
+template <typename T>
+auto GrowPatch(const Layout<T>& layout, const std::vector<std::size_t>& seeds, std::size_t rings)
+    -> std::vector<char>
+{
+    return GrowPatch(BuildAdjacency(layout), seeds, rings);
+}
+
 }  // namespace OpenABF::detail::layout
 
 
@@ -6077,6 +6171,856 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
 
     return result;
 }
+
+}  // namespace OpenABF
+
+// #include "OpenABF/BarrierRelaxation.hpp"
+
+
+/** @file */
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+#include <Eigen/SparseCholesky>
+#include <Eigen/SparseCore>
+
+// #include "OpenABF/Exceptions.hpp"
+
+// #include "OpenABF/HalfEdgeMesh.hpp"
+
+// #include "OpenABF/detail/LayoutBoundary.hpp"
+
+// #include "OpenABF/detail/SymmetricDirichlet.hpp"
+
+
+/** @file */
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <vector>
+
+// #include "OpenABF/Math.hpp"
+
+
+namespace OpenABF::detail::distortion
+{
+
+/**
+ * @brief The shape of one triangle, laid flat in its own plane
+ *
+ * Vertex 0 sits at the origin, vertex 1 at (x1, 0) and vertex 2 at x2, with
+ * x2[1] > 0. A map from this shape to a triangle in a layout has a constant
+ * 2x2 Jacobian, which is what the distortion energies are written in.
+ */
+template <typename T>
+struct FaceShape {
+    /** Distance from vertex 0 to vertex 1 */
+    T x1{0};
+    /** Position of vertex 2 */
+    std::array<T, 2> x2{T(0), T(0)};
+    /** Row-major inverse of the edge matrix [x1, x2[0]; 0, x2[1]] */
+    std::array<T, 4> inv{T(0), T(0), T(0), T(0)};
+    /** Triangle area */
+    T area{0};
+    /** False if the triangle is too thin to define a Jacobian */
+    bool valid{false};
+};
+
+/** @brief Per-face reference shapes for a mesh, in face index order */
+template <typename T>
+struct ReferenceShapes {
+    /** One shape per mesh face */
+    std::vector<FaceShape<T>> faces;
+};
+
+/**
+ * @brief Record the shape of every face from the mesh's current positions
+ *
+ * Uses all position components, so it captures a flat layout and a 3D surface
+ * equally. Only edge lengths and angles are kept.
+ */
+template <class MeshPtr>
+auto CaptureReferenceShapes(const MeshPtr& mesh)
+{
+    using T = typename std::remove_reference_t<decltype(*mesh)>::type;
+    ReferenceShapes<T> out;
+    out.faces.reserve(mesh->num_faces());
+    for (const auto& f : mesh->faces()) {
+        const auto& e0 = f->head;
+        const auto& p0 = e0->vertex->pos;
+        const auto e1 = e0->next->vertex->pos - p0;
+        const auto e2 = e0->next->next->vertex->pos - p0;
+        const auto l1sq = dot(e1, e1);
+        const auto l2sq = dot(e2, e2);
+        FaceShape<T> s;
+        s.x1 = std::sqrt(l1sq);
+        if (s.x1 > T(0)) {
+            s.x2[0] = dot(e1, e2) / s.x1;
+            s.x2[1] = std::sqrt(std::max(T(0), l2sq - s.x2[0] * s.x2[0]));
+        }
+        s.area = s.x1 * s.x2[1] / T(2);
+        const auto tol = T(64) * std::numeric_limits<T>::epsilon() * (l1sq + l2sq);
+        s.valid = s.x1 * s.x2[1] > tol;
+        if (s.valid) {
+            s.inv = {T(1) / s.x1, -s.x2[0] / (s.x1 * s.x2[1]), T(0), T(1) / s.x2[1]};
+        }
+        out.faces.push_back(s);
+    }
+    return out;
+}
+
+/**
+ * @brief Symmetric Dirichlet energy of one triangle against its reference
+ *
+ * With J the Jacobian of the map from the reference shape to triangle `p`,
+ * this is |J|^2 + |J^-1|^2 - 4. It is zero when the triangle is congruent to
+ * the reference and grows without bound as the triangle collapses
+ * \cite smith2015bijective.
+ *
+ * @param ref Reference shape. Must be valid.
+ * @param p Triangle vertex positions in the layout
+ * @param sign Winding of the layout: +1 counter-clockwise, -1 clockwise
+ * @param grad If given, receives the gradient with respect to each vertex
+ * @return The energy, or infinity if the triangle is wound against `sign`
+ * or has no area
+ */
+template <typename T>
+auto SymmetricDirichlet(const FaceShape<T>& ref, const std::array<std::array<T, 2>, 3>& p, T sign,
+                        std::array<std::array<T, 2>, 3>* grad = nullptr) -> T
+{
+    const auto u00 = p[1][0] - p[0][0];
+    const auto u01 = p[2][0] - p[0][0];
+    const auto u10 = p[1][1] - p[0][1];
+    const auto u11 = p[2][1] - p[0][1];
+    const auto& x = ref.inv;
+    const auto a = u00 * x[0] + u01 * x[2];
+    const auto b = u00 * x[1] + u01 * x[3];
+    const auto c = u10 * x[0] + u11 * x[2];
+    const auto d = u10 * x[1] + u11 * x[3];
+    const auto det = a * d - b * c;
+    if (not(sign * det > T(0))) {
+        return std::numeric_limits<T>::infinity();
+    }
+    const auto fro = a * a + b * b + c * c + d * d;
+    const auto invDet2 = T(1) / (det * det);
+    if (grad) {
+        // dE/dJ, then chain through J = U * inv
+        const auto k1 = T(2) * (T(1) + invDet2);
+        const auto k2 = T(2) * fro * invDet2 / det;
+        const auto g0 = k1 * a - k2 * d;
+        const auto g1 = k1 * b + k2 * c;
+        const auto g2 = k1 * c + k2 * b;
+        const auto g3 = k1 * d - k2 * a;
+        (*grad)[1] = {g0 * x[0] + g1 * x[1], g2 * x[0] + g3 * x[1]};
+        (*grad)[2] = {g0 * x[2] + g1 * x[3], g2 * x[2] + g3 * x[3]};
+        (*grad)[0] = {-(*grad)[1][0] - (*grad)[2][0], -(*grad)[1][1] - (*grad)[2][1]};
+    }
+    return fro * (T(1) + invDet2) - T(4);
+}
+
+/**
+ * @brief Largest step along `d` before triangle `p` loses its area
+ *
+ * The signed area of the triangle p + t * d is a quadratic in t. This returns
+ * its smallest positive root, or infinity if the area never reaches zero. Any
+ * step shorter than the result keeps the triangle's winding
+ * \cite smith2015bijective.
+ */
+template <typename T>
+auto FlipFreeStep(const std::array<std::array<T, 2>, 3>& p,
+                  const std::array<std::array<T, 2>, 3>& d) -> T
+{
+    const auto e1x = p[1][0] - p[0][0];
+    const auto e1y = p[1][1] - p[0][1];
+    const auto e2x = p[2][0] - p[0][0];
+    const auto e2y = p[2][1] - p[0][1];
+    const auto f1x = d[1][0] - d[0][0];
+    const auto f1y = d[1][1] - d[0][1];
+    const auto f2x = d[2][0] - d[0][0];
+    const auto f2y = d[2][1] - d[0][1];
+    const auto qa = f1x * f2y - f1y * f2x;
+    const auto qb = e1x * f2y + f1x * e2y - e1y * f2x - f1y * e2x;
+    const auto qc = e1x * e2y - e1y * e2x;
+
+    auto best = std::numeric_limits<T>::infinity();
+    auto consider = [&](T t) {
+        if (t > T(0) and t < best) {
+            best = t;
+        }
+    };
+    if (qa == T(0)) {
+        if (qb != T(0)) {
+            consider(-qc / qb);
+        }
+        return best;
+    }
+    const auto disc = qb * qb - T(4) * qa * qc;
+    if (disc >= T(0)) {
+        // Numerically stable form of the quadratic roots
+        const auto q = -(qb + std::copysign(std::sqrt(disc), qb)) / T(2);
+        consider(q / qa);
+        if (q != T(0)) {
+            consider(qc / q);
+        }
+    }
+    return best;
+}
+
+}  // namespace OpenABF::detail::distortion
+
+
+namespace OpenABF
+{
+
+/**
+ * @brief Per-face triangle shapes that a layout is relaxed toward
+ *
+ * @see CaptureReferenceShapes
+ */
+template <typename T>
+using ReferenceShapes = detail::distortion::ReferenceShapes<T>;
+
+/**
+ * @brief Record the shape of every face from a mesh's current positions
+ *
+ * Call this on a layout before changing it to keep its triangle shapes as the
+ * target for BarrierRelaxation, or on the 3D mesh before flattening to target
+ * the original surface instead. Only edge lengths and angles are stored.
+ */
+template <class MeshPtr>
+auto CaptureReferenceShapes(const MeshPtr& mesh)
+{
+    return detail::distortion::CaptureReferenceShapes(mesh);
+}
+
+namespace detail::relax
+{
+
+/**
+ * @brief Log barrier between point p and segment ab
+ *
+ * With d the distance from p to the segment, the barrier is
+ * -(d - eps)^2 ln(d / eps) / eps^2 for d < eps and zero beyond. It rises to
+ * infinity as the point reaches the segment \cite li2020ipc.
+ *
+ * @param p The point
+ * @param a Segment start
+ * @param b Segment end
+ * @param eps Distance at which the barrier switches on
+ * @param grad If given, receives the gradient with respect to p, a and b
+ * @param dist If given, receives d
+ */
+template <typename T>
+auto Barrier(const std::array<T, 2>& p, const std::array<T, 2>& a, const std::array<T, 2>& b, T eps,
+             std::array<std::array<T, 2>, 3>* grad = nullptr, T* dist = nullptr) -> T
+{
+    const std::array<T, 2> e{b[0] - a[0], b[1] - a[1]};
+    const auto len2 = e[0] * e[0] + e[1] * e[1];
+    T t{0};
+    if (len2 > T(0)) {
+        t = std::clamp(((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / len2, T(0), T(1));
+    }
+    const std::array<T, 2> diff{p[0] - a[0] - t * e[0], p[1] - a[1] - t * e[1]};
+    const auto d = std::hypot(diff[0], diff[1]);
+    if (dist) {
+        *dist = d;
+    }
+    if (grad) {
+        *grad = {};
+    }
+    if (d >= eps) {
+        return T(0);
+    }
+    if (not(d > T(0))) {
+        return std::numeric_limits<T>::infinity();
+    }
+    const auto gap = d - eps;
+    const auto lg = std::log(d / eps);
+    if (grad) {
+        const auto slope = (-T(2) * gap * lg - gap * gap / d) / (eps * eps);
+        const std::array<T, 2> g{slope * diff[0] / d, slope * diff[1] / d};
+        (*grad)[0] = g;
+        (*grad)[1] = {-(T(1) - t) * g[0], -(T(1) - t) * g[1]};
+        (*grad)[2] = {-t * g[0], -t * g[1]};
+    }
+    return -gap * gap * lg / (eps * eps);
+}
+
+/**
+ * @brief Distortion-plus-barrier energy over a patch of a layout
+ *
+ * The energy is the area-weighted symmetric Dirichlet energy of the patch
+ * faces plus a barrier between every boundary vertex and the boundary
+ * segments it is not next to. Only the free vertices move.
+ */
+template <typename T>
+class Problem
+{
+public:
+    /** Vertex positions */
+    using Points = std::vector<layout::Point<T>>;
+    /** One row per free vertex */
+    using Gradient = Eigen::Matrix<T, Eigen::Dynamic, 2>;
+    /** A boundary vertex and a boundary segment close enough to interact */
+    struct Pair {
+        /** Vertex index */
+        std::size_t p;
+        /** Segment index */
+        std::size_t s;
+    };
+
+    /**
+     * @param layout The layout. Must outlive the problem.
+     * @param reference Target shape per face. Must outlive the problem.
+     * @param isFree Per vertex, non-zero if the vertex may move
+     * @param eps Barrier width
+     * @param kappa Barrier stiffness
+     */
+    Problem(const layout::Layout<T>& layout, const ReferenceShapes<T>& reference,
+            const std::vector<char>& isFree, T eps, T kappa)
+        : layout_{layout}
+        , reference_{reference}
+        , eps_{eps}
+        , kappa_{kappa}
+        , sign_{layout.orientation()}
+        , free_index_(layout.uv.size(), layout::kNone)
+    {
+        for (std::size_t v = 0; v < isFree.size(); ++v) {
+            if (isFree[v]) {
+                free_index_[v] = free_.size();
+                free_.push_back(v);
+            }
+        }
+        // Faces with a free vertex, weighted by their share of the patch area
+        std::vector<char> touched(layout.uv.size(), 0);
+        T area{0};
+        for (std::size_t f = 0; f < layout.faces.size(); ++f) {
+            const auto& t = layout.faces[f];
+            if (not(isFree[t[0]] or isFree[t[1]] or isFree[t[2]])) {
+                continue;
+            }
+            faces_.push_back(f);
+            touched[t[0]] = touched[t[1]] = touched[t[2]] = 1;
+            if (reference.faces[f].valid) {
+                area += reference.faces[f].area;
+            }
+        }
+        mean_area_ = faces_.empty() or not(area > T(0)) ? T(1) : area / T(faces_.size());
+        // Boundary segments and vertices on the patch
+        std::vector<char> onPatch(layout.uv.size(), 0);
+        for (std::size_t i = 0; i < layout.segments.size(); ++i) {
+            const auto& s = layout.segments[i];
+            if (touched[s.a] or touched[s.b]) {
+                segments_.push_back(i);
+                onPatch[s.a] = onPatch[s.b] = 1;
+            }
+        }
+        for (std::size_t v = 0; v < onPatch.size(); ++v) {
+            if (onPatch[v]) {
+                boundary_vertices_.push_back(v);
+            }
+        }
+    }
+
+    /** @brief Indices of the vertices that may move */
+    [[nodiscard]] auto free_vertices() const -> const std::vector<std::size_t>& { return free_; }
+
+    /** @brief Row of a vertex in the gradient, or kNone if it is fixed */
+    [[nodiscard]] auto free_index(std::size_t v) const -> std::size_t { return free_index_[v]; }
+
+    /** @brief Indices of the faces with at least one free vertex */
+    [[nodiscard]] auto faces() const -> const std::vector<std::size_t>& { return faces_; }
+
+    /** @brief Distortion part of the last energy() call */
+    [[nodiscard]] auto last_distortion_energy() const -> T { return last_distortion_; }
+
+    /** @brief Barrier part of the last energy() call */
+    [[nodiscard]] auto last_barrier_energy() const -> T { return last_barrier_; }
+
+    /**
+     * @brief Collect the vertex-segment pairs within twice the barrier width
+     *
+     * Skips segments at or within two steps of the vertex along its loop,
+     * which are close by construction, and pairs with nothing free to move.
+     */
+    [[nodiscard]] auto gather_pairs(const Points& uv) const -> std::vector<Pair>
+    {
+        std::vector<Pair> pairs;
+        if (segments_.empty()) {
+            return pairs;
+        }
+        const auto& segs = layout_.segments;
+        layout::SegmentGrid<T> grid(uv, segs, segments_, T(2) * eps_);
+        std::vector<std::size_t> near;
+        for (auto p : boundary_vertices_) {
+            near.clear();
+            grid.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            std::sort(near.begin(), near.end());
+            near.erase(std::unique(near.begin(), near.end()), near.end());
+            const auto own = layout_.vertex_segment[p];
+            for (auto si : near) {
+                const auto& s = segs[si];
+                // The segment starting at p covers p and the vertex after it
+                if (layout_.loop_distance(own, si) <= 2 or
+                    layout_.loop_distance(own, layout_.next_segment(si)) <= 2) {
+                    continue;
+                }
+                if (free_index_[p] == layout::kNone and free_index_[s.a] == layout::kNone and
+                    free_index_[s.b] == layout::kNone) {
+                    continue;
+                }
+                pairs.push_back({p, si});
+            }
+        }
+        return pairs;
+    }
+
+    /**
+     * @brief Evaluate the energy, and optionally its gradient
+     *
+     * @return The energy, or infinity if a patch face is flipped or a vertex
+     * touches a segment
+     */
+    auto energy(const Points& uv, const std::vector<Pair>& pairs, Gradient* grad) const -> T
+    {
+        using Tri = std::array<layout::Point<T>, 3>;
+        const auto inf = std::numeric_limits<T>::infinity();
+        if (grad) {
+            grad->setZero(static_cast<Eigen::Index>(free_.size()), 2);
+        }
+        auto add = [&](std::size_t v, const layout::Point<T>& g, T w) {
+            const auto i = free_index_[v];
+            if (i != layout::kNone) {
+                (*grad)(static_cast<Eigen::Index>(i), 0) += w * g[0];
+                (*grad)(static_cast<Eigen::Index>(i), 1) += w * g[1];
+            }
+        };
+        Tri g;
+        T distortion{0};
+        for (auto f : faces_) {
+            const auto& shape = reference_.faces[f];
+            if (not shape.valid) {
+                continue;
+            }
+            const auto& t = layout_.faces[f];
+            const auto w = shape.area / mean_area_;
+            const auto e = distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
+                                                          sign_, grad ? &g : nullptr);
+            if (e == inf) {
+                return inf;
+            }
+            distortion += w * e;
+            if (grad) {
+                for (std::size_t k = 0; k < 3; ++k) {
+                    add(t[k], g[k], w);
+                }
+            }
+        }
+        T barrier{0};
+        for (const auto& pr : pairs) {
+            const auto& s = layout_.segments[pr.s];
+            const auto e = Barrier(uv[pr.p], uv[s.a], uv[s.b], eps_, grad ? &g : nullptr);
+            if (e == inf) {
+                return inf;
+            }
+            if (e == T(0)) {
+                continue;
+            }
+            barrier += kappa_ * e;
+            if (grad) {
+                add(pr.p, g[0], kappa_);
+                add(s.a, g[1], kappa_);
+                add(s.b, g[2], kappa_);
+            }
+        }
+        last_distortion_ = distortion;
+        last_barrier_ = barrier;
+        return distortion + barrier;
+    }
+
+    /**
+     * @brief Longest step along `dir` that is safe to try
+     *
+     * Stays short of flipping any patch face, and moves no vertex further
+     * than half the barrier width so no pair can skip past its barrier.
+     */
+    auto max_step(const Points& uv, const Gradient& dir) const -> T
+    {
+        using Tri = std::array<layout::Point<T>, 3>;
+        T maxMove{0};
+        for (Eigen::Index i = 0; i < dir.rows(); ++i) {
+            maxMove = std::max(maxMove, std::hypot(dir(i, 0), dir(i, 1)));
+        }
+        if (not(maxMove > T(0))) {
+            return T(0);
+        }
+        auto step = T(0.5) * eps_ / maxMove;
+        auto move = [&](std::size_t v) {
+            const auto i = free_index_[v];
+            return i == layout::kNone ? layout::Point<T>{T(0), T(0)}
+                                      : layout::Point<T>{dir(static_cast<Eigen::Index>(i), 0),
+                                                         dir(static_cast<Eigen::Index>(i), 1)};
+        };
+        for (auto f : faces_) {
+            const auto& t = layout_.faces[f];
+            const auto bound = distortion::FlipFreeStep(Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
+                                                        Tri{move(t[0]), move(t[1]), move(t[2])});
+            step = std::min(step, T(0.9) * bound);
+        }
+        return step;
+    }
+
+    /** @brief True if two boundary segments on the patch cross */
+    [[nodiscard]] auto has_crossing(const Points& uv) const -> bool
+    {
+        return layout::HasCrossing(uv, layout_.segments, segments_, T(4) * eps_);
+    }
+
+    /**
+     * @brief Cotangent Laplacian of the reference shapes over the free vertices
+     *
+     * Used as a preconditioner, so weights are clamped to keep it positive
+     * definite.
+     */
+    [[nodiscard]] auto laplacian() const -> Eigen::SparseMatrix<T>
+    {
+        using Triplet = Eigen::Triplet<T>;
+        std::vector<Triplet> triplets;
+        bool anchored{false};
+        T diagonal{0};
+        for (auto f : faces_) {
+            const auto& shape = reference_.faces[f];
+            const auto& t = layout_.faces[f];
+            const std::array<layout::Point<T>, 3> x{layout::Point<T>{T(0), T(0)},
+                                                    layout::Point<T>{shape.x1, T(0)}, shape.x2};
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto& o = x[k];
+                const auto& a = x[(k + 1) % 3];
+                const auto& b = x[(k + 2) % 3];
+                const auto cross = std::abs(layout::Orient(o, a, b));
+                const auto dot = (a[0] - o[0]) * (b[0] - o[0]) + (a[1] - o[1]) * (b[1] - o[1]);
+                const auto w =
+                    shape.valid ? std::clamp(dot / std::max(cross, kTiny), T(1e-3), T(1e2)) : T(1);
+                const std::array<std::size_t, 2> edge{t[(k + 1) % 3], t[(k + 2) % 3]};
+                for (std::size_t side = 0; side < 2; ++side) {
+                    const auto i = free_index_[edge[side]];
+                    const auto j = free_index_[edge[1 - side]];
+                    if (i == layout::kNone) {
+                        continue;
+                    }
+                    triplets.emplace_back(i, i, w);
+                    diagonal += w;
+                    if (j != layout::kNone) {
+                        triplets.emplace_back(i, j, -w);
+                    } else {
+                        anchored = true;
+                    }
+                }
+            }
+        }
+        // With nothing fixed the Laplacian is singular; nudge it
+        if (not anchored and not free_.empty()) {
+            const auto shift = T(1e-6) * diagonal / T(free_.size());
+            for (std::size_t i = 0; i < free_.size(); ++i) {
+                triplets.emplace_back(i, i, shift);
+            }
+        }
+        const auto n = static_cast<Eigen::Index>(free_.size());
+        Eigen::SparseMatrix<T> L(n, n);
+        L.setFromTriplets(triplets.begin(), triplets.end());
+        return L;
+    }
+
+private:
+    static constexpr T kTiny = std::numeric_limits<T>::min();
+
+    const layout::Layout<T>& layout_;
+    const ReferenceShapes<T>& reference_;
+    T eps_;
+    T kappa_;
+    T sign_;
+    T mean_area_{1};
+    std::vector<std::size_t> free_;
+    std::vector<std::size_t> free_index_;
+    std::vector<std::size_t> faces_;
+    std::vector<std::size_t> segments_;
+    std::vector<std::size_t> boundary_vertices_;
+    mutable T last_distortion_{0};
+    mutable T last_barrier_{0};
+};
+
+}  // namespace detail::relax
+
+/** @brief Outcome of a BarrierRelaxation run */
+template <typename T>
+struct RelaxResult {
+    /** @brief Number of descent steps taken */
+    std::size_t iterations{0};
+    /** @brief Energy of the layout passed in */
+    T initial_energy{0};
+    /** @brief Energy of the layout written back */
+    T final_energy{0};
+};
+
+/**
+ * @brief Relax a layout toward reference triangle shapes without letting it
+ * flip or overlap
+ *
+ * Lowers the symmetric Dirichlet distortion \cite smith2015bijective of a
+ * flattened mesh against a set of reference shapes. Two things keep the
+ * layout valid while it moves:
+ * - the distortion energy grows without bound as a triangle collapses, and
+ * - a log barrier \cite li2020ipc pushes a boundary vertex away from any
+ *   other part of the boundary it comes near.
+ *
+ * Every step is also limited so that no triangle can flip, and is rejected if
+ * it would make the boundary cross itself. A layout that starts free of
+ * overlap therefore stays free of overlap, however far the reference shapes
+ * would otherwise pull it.
+ *
+ * The layout is read from and written to `pos[0]`, `pos[1]`. Work can be
+ * limited to a patch: the seed vertices and everything fewer than `rings`
+ * edges away from them. Vertices outside the patch do not move.
+ *
+ * The usual use is after OverlapRepair, with the shapes of the layout from
+ * before the repair as the reference. The repair pushes an overlapping region
+ * apart at the cost of some distortion, and relaxing gives most of it back.
+ *
+ * @tparam T Floating-point type
+ * @tparam MeshType HalfEdgeMesh type. Faces must be triangles.
+ * @tparam Solver Eigen sparse solver used to factor the preconditioner, a
+ * symmetric positive-definite cotangent Laplacian
+ */
+template <typename T, class MeshType = HalfEdgeMesh<T>,
+          class Solver = Eigen::SimplicialLDLT<Eigen::SparseMatrix<T>>>
+class BarrierRelaxation
+{
+public:
+    /** @brief Mesh type alias */
+    using Mesh = MeshType;
+    /** @brief Reference shape type */
+    using Reference = ReferenceShapes<T>;
+    /** @brief Result type */
+    using Result = RelaxResult<T>;
+
+    /**
+     * @brief Set the patch size, in edges from the seed vertices
+     *
+     * A vertex is free to move if it is fewer than `rings` edges from a seed.
+     * Larger patches spread the remaining distortion more thinly.
+     */
+    void set_rings(std::size_t rings) { rings_ = rings; }
+    /** @brief Patch size, in edges from the seed vertices */
+    [[nodiscard]] auto rings() const -> std::size_t { return rings_; }
+
+    /**
+     * @brief Set the distance at which the boundary starts to repel itself,
+     * as a fraction of the layout's mean boundary edge length
+     *
+     * Parts of the boundary closer than this are pushed apart, so a crack
+     * whose sides nearly touch is opened to roughly this width.
+     *
+     * @throws std::invalid_argument if not positive
+     */
+    void set_barrier_width(T width)
+    {
+        if (not(width > T(0))) {
+            throw std::invalid_argument("Barrier width must be positive");
+        }
+        barrier_width_ = width;
+    }
+    /** @brief Barrier width, as a fraction of the mean boundary edge length */
+    [[nodiscard]] auto barrier_width() const -> T { return barrier_width_; }
+
+    /**
+     * @brief Set the weight of the barrier relative to the distortion energy
+     *
+     * @throws std::invalid_argument if not positive
+     */
+    void set_barrier_stiffness(T stiffness)
+    {
+        if (not(stiffness > T(0))) {
+            throw std::invalid_argument("Barrier stiffness must be positive");
+        }
+        barrier_stiffness_ = stiffness;
+    }
+    /** @brief Weight of the barrier relative to the distortion energy */
+    [[nodiscard]] auto barrier_stiffness() const -> T { return barrier_stiffness_; }
+
+    /** @brief Set the maximum number of descent steps */
+    void set_max_iterations(std::size_t iterations) { max_iterations_ = iterations; }
+    /** @brief Maximum number of descent steps */
+    [[nodiscard]] auto max_iterations() const -> std::size_t { return max_iterations_; }
+
+    /**
+     * @brief Set the stall limit
+     *
+     * The run stops after this many steps in a row that each lower the energy
+     * by less than the tolerance.
+     */
+    void set_stall_iterations(std::size_t iterations) { stall_iterations_ = iterations; }
+    /** @brief Number of consecutive low-progress steps that ends the run */
+    [[nodiscard]] auto stall_iterations() const -> std::size_t { return stall_iterations_; }
+
+    /** @brief Set the relative energy decrease below which a step counts as stalled */
+    void set_tolerance(T tolerance) { tolerance_ = tolerance; }
+    /** @brief Relative energy decrease below which a step counts as stalled */
+    [[nodiscard]] auto tolerance() const -> T { return tolerance_; }
+
+    /**
+     * @brief Relax the whole layout
+     *
+     * @param mesh Flattened mesh, free of flips and boundary crossings
+     * @param reference Target shapes, one per face of `mesh`
+     * @throws std::invalid_argument if `reference` doesn't match the mesh
+     * @throws SolverException if the layout already flips or overlaps, or if
+     * the preconditioner can't be factored. The mesh is left unchanged.
+     */
+    auto compute(const typename Mesh::Pointer& mesh, const Reference& reference) const -> Result
+    {
+        return run(mesh, reference, nullptr);
+    }
+
+    /**
+     * @brief Relax the patch around a set of seed vertices
+     *
+     * @param mesh Flattened mesh. The patch must be free of flips and
+     * boundary crossings.
+     * @param reference Target shapes, one per face of `mesh`
+     * @param seeds Vertex indices at the centre of the patch
+     * @throws std::invalid_argument if `reference` doesn't match the mesh or
+     * a seed is not a vertex index
+     * @throws SolverException if the patch already flips or overlaps, or if
+     * the preconditioner can't be factored. The mesh is left unchanged.
+     */
+    auto compute(const typename Mesh::Pointer& mesh, const Reference& reference,
+                 const std::vector<std::size_t>& seeds) const -> Result
+    {
+        return run(mesh, reference, &seeds);
+    }
+
+    /** @copydoc compute(const typename Mesh::Pointer&, const Reference&) const */
+    static auto Compute(const typename Mesh::Pointer& mesh, const Reference& reference) -> Result
+    {
+        return BarrierRelaxation().compute(mesh, reference);
+    }
+
+    /**
+     * @copydoc compute(const typename Mesh::Pointer&, const Reference&,
+     * const std::vector<std::size_t>&) const
+     */
+    static auto Compute(const typename Mesh::Pointer& mesh, const Reference& reference,
+                        const std::vector<std::size_t>& seeds) -> Result
+    {
+        return BarrierRelaxation().compute(mesh, reference, seeds);
+    }
+
+private:
+    auto run(const typename Mesh::Pointer& mesh, const Reference& reference,
+             const std::vector<std::size_t>* seeds) const -> Result
+    {
+        namespace dl = detail::layout;
+        using Problem = detail::relax::Problem<T>;
+        using Gradient = typename Problem::Gradient;
+
+        if (reference.faces.size() != mesh->num_faces()) {
+            throw std::invalid_argument("Reference shapes do not match the mesh's faces");
+        }
+        const auto layout = dl::ExtractLayout(mesh);
+        const auto isFree =
+            seeds ? dl::GrowPatch(layout, *seeds, rings_) : std::vector<char>(layout.uv.size(), 1);
+        const auto eps = barrier_width_ * layout.mean_boundary_edge();
+        const Problem problem(layout, reference, isFree, eps, barrier_stiffness_);
+        const auto& free = problem.free_vertices();
+        Result result;
+        if (free.empty() or not(eps > T(0))) {
+            return result;
+        }
+
+        auto uv = layout.uv;
+        auto pairs = problem.gather_pairs(uv);
+        Gradient grad;
+        auto energy = problem.energy(uv, pairs, &grad);
+        if (not std::isfinite(energy) or problem.has_crossing(uv)) {
+            throw SolverException(
+                "BarrierRelaxation: layout must be free of flipped faces and "
+                "boundary crossings");
+        }
+        result.initial_energy = result.final_energy = energy;
+
+        Solver solver;
+        solver.compute(problem.laplacian());
+        if (solver.info() != Eigen::Success) {
+            throw SolverException("BarrierRelaxation: failed to factor the preconditioner");
+        }
+
+        auto trial = uv;
+        T lastStep{1};
+        std::size_t stalled{0};
+        for (; result.iterations < max_iterations_; ++result.iterations) {
+            if (result.iterations > 0) {
+                pairs = problem.gather_pairs(uv);
+                energy = problem.energy(uv, pairs, &grad);
+            }
+            const Gradient dir = -solver.solve(grad);
+            const auto slope = (grad.array() * dir.array()).sum();
+            if (not(slope < -kMinSlope)) {
+                break;
+            }
+            // Backtrack until the energy drops enough and nothing crosses
+            auto step = std::min(problem.max_step(uv, dir), T(2) * lastStep);
+            T trialEnergy{0};
+            bool accepted{false};
+            for (int i = 0; i < kMaxBacktracks and step > T(0); ++i, step *= T(0.5)) {
+                for (std::size_t k = 0; k < free.size(); ++k) {
+                    const auto row = static_cast<Eigen::Index>(k);
+                    trial[free[k]] = {uv[free[k]][0] + step * dir(row, 0),
+                                      uv[free[k]][1] + step * dir(row, 1)};
+                }
+                trialEnergy = problem.energy(trial, pairs, nullptr);
+                if (trialEnergy <= energy + kArmijo * step * slope and
+                    not problem.has_crossing(trial)) {
+                    accepted = true;
+                    break;
+                }
+            }
+            if (not accepted) {
+                break;
+            }
+            lastStep = step;
+            const auto drop = energy - trialEnergy;
+            uv.swap(trial);
+            result.final_energy = trialEnergy;
+            stalled = drop < tolerance_ * std::max(energy, T(1)) ? stalled + 1 : 0;
+            if (stalled >= stall_iterations_) {
+                ++result.iterations;
+                break;
+            }
+        }
+
+        dl::ApplyLayout(uv, mesh);
+        return result;
+    }
+
+    static constexpr T kMinSlope = T(1e-12);
+    static constexpr T kArmijo = T(1e-4);
+    static constexpr int kMaxBacktracks = 40;
+
+    std::size_t rings_{60};
+    T barrier_width_{T(0.5)};
+    T barrier_stiffness_{T(1)};
+    std::size_t max_iterations_{3000};
+    std::size_t stall_iterations_{20};
+    T tolerance_{T(1e-7)};
+};
 
 }  // namespace OpenABF
 

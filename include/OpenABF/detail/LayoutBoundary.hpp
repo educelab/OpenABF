@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -458,6 +459,99 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     std::sort(hits.begin(), hits.end());
     hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
     return hits;
+}
+
+/** @brief Vertex-to-vertex and vertex-to-face adjacency in compressed rows */
+struct Adjacency {
+    /** Row offsets into `neighbors`, one per vertex plus an end marker */
+    std::vector<std::size_t> neighbor_start;
+    /** Neighbouring vertices. A neighbour can appear more than once. */
+    std::vector<std::size_t> neighbors;
+    /** Row offsets into `faces`, one per vertex plus an end marker */
+    std::vector<std::size_t> face_start;
+    /** Faces around each vertex */
+    std::vector<std::size_t> faces;
+};
+
+/** @brief Build the vertex adjacency of a layout */
+template <typename T>
+auto BuildAdjacency(const Layout<T>& layout) -> Adjacency
+{
+    const auto nv = layout.uv.size();
+    Adjacency adj;
+    adj.neighbor_start.assign(nv + 1, 0);
+    adj.face_start.assign(nv + 1, 0);
+    for (const auto& t : layout.faces) {
+        for (auto v : t) {
+            adj.neighbor_start[v + 1] += 2;
+            adj.face_start[v + 1] += 1;
+        }
+    }
+    for (std::size_t v = 0; v < nv; ++v) {
+        adj.neighbor_start[v + 1] += adj.neighbor_start[v];
+        adj.face_start[v + 1] += adj.face_start[v];
+    }
+    adj.neighbors.resize(adj.neighbor_start[nv]);
+    adj.faces.resize(adj.face_start[nv]);
+    auto nextNeighbor = adj.neighbor_start;
+    auto nextFace = adj.face_start;
+    for (std::size_t f = 0; f < layout.faces.size(); ++f) {
+        const auto& t = layout.faces[f];
+        for (std::size_t k = 0; k < 3; ++k) {
+            adj.neighbors[nextNeighbor[t[k]]++] = t[(k + 1) % 3];
+            adj.neighbors[nextNeighbor[t[k]]++] = t[(k + 2) % 3];
+            adj.faces[nextFace[t[k]]++] = f;
+        }
+    }
+    return adj;
+}
+
+/**
+ * @brief Flag the vertices fewer than `rings` edges away from a seed
+ *
+ * With rings == 1 only the seeds are flagged.
+ *
+ * @throws std::invalid_argument if a seed is not a vertex index
+ */
+inline auto GrowPatch(const Adjacency& adj, const std::vector<std::size_t>& seeds,
+                      std::size_t rings) -> std::vector<char>
+{
+    const auto nv = adj.neighbor_start.size() - 1;
+    std::vector<std::size_t> dist(nv, kNone);
+    std::vector<std::size_t> queue;
+    for (auto s : seeds) {
+        if (s >= nv) {
+            throw std::invalid_argument("Seed vertex index out of range");
+        }
+        if (dist[s] == kNone) {
+            dist[s] = 0;
+            queue.push_back(s);
+        }
+    }
+    std::vector<char> inPatch(nv, 0);
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const auto v = queue[head];
+        if (dist[v] >= rings) {
+            break;
+        }
+        inPatch[v] = 1;
+        for (auto i = adj.neighbor_start[v]; i < adj.neighbor_start[v + 1]; ++i) {
+            const auto w = adj.neighbors[i];
+            if (dist[w] == kNone) {
+                dist[w] = dist[v] + 1;
+                queue.push_back(w);
+            }
+        }
+    }
+    return inPatch;
+}
+
+/** @copydoc GrowPatch(const Adjacency&, const std::vector<std::size_t>&, std::size_t) */
+template <typename T>
+auto GrowPatch(const Layout<T>& layout, const std::vector<std::size_t>& seeds, std::size_t rings)
+    -> std::vector<char>
+{
+    return GrowPatch(BuildAdjacency(layout), seeds, rings);
 }
 
 }  // namespace OpenABF::detail::layout
