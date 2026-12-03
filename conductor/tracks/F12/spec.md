@@ -55,33 +55,33 @@ fix has to be local and stay close to the LSCM shapes.
   - It worked on w55_s00 after a hand parameter sweep.
 
 ## Acceptance Criteria
-- [ ] Checker
-  - [ ] Public free function reports flipped faces and boundary self-crossings
+- [x] Checker
+  - [x] Public free function reports flipped faces and boundary self-crossings
         for a flattened mesh
-  - [ ] Handles multiple boundary loops (holes)
-  - [ ] Runs in roughly O(n) for typical layouts (grid hash)
-- [ ] Relaxation
-  - [ ] Public algorithm takes an overlap-free layout plus a reference shape
+  - [x] Handles multiple boundary loops (holes)
+  - [x] Runs in roughly O(n) for typical layouts (grid hash)
+- [x] Relaxation
+  - [x] Public algorithm takes an overlap-free layout plus a reference shape
         and lowers distortion
-  - [ ] Never produces a flipped face or a boundary crossing
-  - [ ] Restricted to a patch around a given vertex set
-- [ ] Repair
-  - [ ] Public algorithm turns the synthetic overlap fixtures into
+  - [x] Never produces a flipped face or a boundary crossing
+  - [x] Restricted to a patch around a given vertex set
+- [x] Repair
+  - [x] Public algorithm turns the synthetic overlap fixtures into
         overlap-free layouts (0 crossings, 0 flips)
-  - [ ] Reports failure through a status or exception rather than returning
+  - [x] Reports failure through a status or exception rather than returning
         an overlapping layout silently
-- [ ] Combined pipeline (check → repair → relax)
-  - [ ] Reproduces the prototype's w55_s00 result: 0 crossings, 0 flips,
+- [x] Combined pipeline (check → repair → relax)
+  - [x] Reproduces the prototype's w55_s00 result: 0 crossings, 0 flips,
         worst angle change ≤ ~10°
-  - [ ] Checked by an example program, not by a unit test (the mesh is not
+  - [x] Checked by an example program, not by a unit test (the mesh is not
         in the repo)
-- [ ] Tests, docs and build
-  - [ ] Tests follow strict TDD and cover correctness, edge cases and
+- [x] Tests, docs and build
+  - [x] Tests follow strict TDD and cover correctness, edge cases and
         numerical accuracy, including a finite-difference gradient check
-  - [ ] Doxygen comments on the public API
-  - [ ] Citations added to `docs/citations.bib`
-  - [ ] Single header regenerated
-  - [ ] Only runtime dependency is Eigen
+  - [x] Doxygen comments on the public API
+  - [x] Citations added to `docs/citations.bib`
+  - [x] Single header regenerated
+  - [x] Only runtime dependency is Eigen
 
 ## Design Decisions (Phase 1)
 
@@ -112,12 +112,15 @@ winding.
   boundary segment pairs, and inverted boundary loops, plus `is_injective()`.
 - `BarrierRelaxation<T, MeshType>` — algorithm class with static `Compute`,
   instance `compute`, and `set_*`. Takes the mesh, the reference shapes, and
-  seed vertex indices. The patch is the seeds grown by `rings`.
+  seed vertex indices. The patch is the seeds grown by `rings`. Returns a
+  `RelaxResult` (steps taken, energy before and after). Throws
+  `SolverException` if the patch already flips or overlaps.
 - `OverlapRepair<T, MeshType>` — same class conventions. Returns a
   `RepairResult` (success flag, iterations, remaining crossings and flips,
   moved vertex indices).
 - `RepairOverlaps(mesh)` — convenience free function: check, repair, then
-  relax around the vertices repair moved.
+  relax around the vertices repair moved. Returns both results. A second
+  overload takes configured `OverlapRepair` and `BarrierRelaxation` objects.
 - **Failure.** Repair that cannot reach 0 crossings and 0 flips restores the
   input UVs and returns `success == false`. It does not throw, because
   failure is an expected outcome of a heuristic. Solver and mesh errors still
@@ -158,6 +161,68 @@ positive (a branch point at an interior vertex absorbs the extra turning).
 - Crossing test: proper crossings, plus a boundary vertex lying exactly on
   another segment's interior with its two neighbours on opposite sides.
   Segments that only touch or overlap collinearly are not crossings.
+
+### Changes from the prototype (Phase 4)
+The prototype's rules for picking constraints assumed a mesh far larger than
+the search radius. Two were replaced so the same code works on small charts:
+
+- **Facing test instead of loop distance.** The prototype ignored boundary
+  segments within 50 loop steps of a vertex. The library instead requires the
+  other segment's inward normal to oppose the vertex's (dot below -0.25) and
+  to lie across the boundary from it (within 60° of the normal). This also
+  leaves a crack's tip vertex unconstrained.
+- **Inner-side constraints need real overlap.** A facing boundary on a
+  vertex's inner side is only treated as overlap if the vertex is strictly
+  inside a face it doesn't belong to. Otherwise it is the far side of the
+  same strip of mesh.
+- Success means no boundary crossings and no flipped faces in the repaired
+  patch. Flipped faces elsewhere are not this algorithm's concern.
+
+### Tuned defaults (3.4)
+Measured on w55_s00 (h = 6.96 px), relaxing from the repaired layout. Angle
+change is against the input layout. "Seam" is the worst angle change among
+faces that straddle the patch edge.
+
+| ε (×h) | Rings | Fade | Steps | Time | Worst | >5° | >2° | Seam | Min gap |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.5 | 60 | 0 | 1135 | 7.6 s | 6.0° | 8 | 1304 | 3.06° | 2.13 px |
+| 0.25 | 60 | 0 | 1923 | 12.2 s | 6.0° | 9 | 1227 | 2.93° | 1.19 px |
+| 0.1 | 60 | 0 | 3000 | 20.5 s | 6.1° | 9 | 1210 | 2.84° | 0.54 px |
+| 0.05 | 60 | 0 | 3000 | 22.6 s | 6.0° | 6 | 1351 | 2.63° | 0.28 px |
+| 0.5 | 60 | 0.5 | 794 | 6.1 s | 5.9° | 11 | 1844 | 0.43° | 2.10 px |
+| 0.5 | 60 | 1 | 785 | 7.4 s | 6.0° | 13 | 2390 | 0.06° | 2.08 px |
+| 0.5 | 60 | 2 | 713 | 6.2 s | 6.2° | 34 | 3243 | 0.00° | 2.02 px |
+| 0.5 | 120 | 0 | 1014 | 17.8 s | 5.4° | 3 | 677 | 1.16° | 2.17 px |
+| 0.5 | 120 | 1 | 1349 | 23.2 s | 6.2° | 8 | 1249 | 0.01° | 2.11 px |
+| **0.25** | **60** | **1** | 1773 | 14.7 s | 6.3° | 15 | 2183 | 0.05° | 1.17 px |
+| 0.25 | 80 | 1 | 2516 | 24.8 s | 6.1° | 12 | 1703 | 0.03° | 1.18 px |
+| 0.25 | 120 | 1 | 2171 | 39.3 s | 6.0° | 9 | 1191 | 0.01° | 1.19 px |
+
+- **Slit width.** The gap the barrier leaves is about 0.6–0.8 ε, and ε has
+  almost no effect on distortion. It only costs steps. Default ε is now
+  0.25h, which halves the slit (2.1 px → 1.2 px here).
+- **Seam.** New setting `set_edge_fade(p)`: a face's distortion weight is
+  multiplied by (1 − t)^−p, with t running from 0 at the seeds to 1 at the
+  patch edge. p = 1 removes the seam (3.06° → 0.05°) at no extra cost, and
+  moves some distortion into the 2–5° range mid-patch. Default p is 1.
+- A larger patch lowers distortion everywhere but costs time roughly in
+  proportion. Default rings stays 60.
+- The 3000-step cap is reached below ε = 0.25h.
+
+### Final w55_s00 result (5.3)
+`openabf_example_repair_overlap w55_s00.obj out.obj 20514 7587`, Release
+build, library defaults (2.89M vertices, 5.77M faces):
+
+| Stage | Crossings | Flipped | Faces >5° / >15° / >30° | Worst | Max move |
+|---|---|---|---|---|---|
+| Input | 4 | 0 | – | – | – |
+| Prototype (repair + relax) | 0 | 0 | 19 / 0 / 0 | 8.6° | 27.4 px |
+| Library (`RepairOverlaps`) | 0 | 0 | 15 / 0 / 0 | 6.3° | 24.4 px |
+
+Timing: check 0.6 s; repair 55 iterations in about 1.9 s; relaxation 1773
+steps; repair plus relaxation 14.7 s. Building the `HalfEdgeMesh` from the
+OBJ takes 8.2 s. The prototype's `uvcheck` confirms 0 crossings and 0 flips
+on the written OBJ.
 
 ## Dependencies
 - Existing:

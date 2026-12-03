@@ -6,20 +6,28 @@
   "github_issue": "https://github.com/educelab/OpenABF/issues/105",
   "created": "2026-11-30",
   "updated": "2026-12-03",
-  "current_phase": 2,
-  "current_task": "2.4",
+  "current_phase": 5,
+  "current_task": "5.5",
   "phases": {
     "total": 6,
-    "completed": 2
+    "completed": 5
   },
   "tasks": {
     "total": 25,
-    "completed": 10
+    "completed": 24
   },
   "commits": [
     "d139cc7: docs(conductor): Add F12 track and Phase 1 design decisions (#105)",
     "6835db5: test: Add overlapping-layout mesh fixtures (F12)",
     "1ba5d31: test: Add failing tests for CheckInjectivity (F12)",
-    "d5cc7df: feat: Add CheckInjectivity for flipped faces and boundary crossings (F12)"
+    "d5cc7df: feat: Add CheckInjectivity for flipped faces and boundary crossings (F12)",
+    "dc5bd99: chore(conductor): Mark F12 tasks 2.1-2.3 complete",
+    "7b1928f: test: Add failing tests for barrier relaxation (F12)",
+    "400a5b2: feat: Add BarrierRelaxation with symmetric Dirichlet energy and IPC barrier (F12)",
+    "b88a92c: test: Add failing tests for OverlapRepair and RepairOverlaps (F12)",
+    "1dfc1a3: feat: Add OverlapRepair and the RepairOverlaps pipeline (F12)",
+    "6c4a0d9: docs: Add overlap repair example tool (F12)",
+    "5714f90: feat: Fade the relaxation patch toward its edge and tune defaults (F12)",
+    "34c1603: docs: Document overlap repair in README, examples and citations (F12)"
   ]
 }

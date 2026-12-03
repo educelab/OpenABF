@@ -41,10 +41,10 @@ has the guarantee and repair hands off to it. Tests come first in every phase
   - float and double
 - [x] 2.3 Implement the boundary loops, segment grid hash and exact crossing
           test, and add the result to the public header
-- [ ] 2.4 Phase checkpoint: ctest, examples, API review
+- [x] 2.4 Phase checkpoint: ctest, examples, API review
 
 ## Phase 3: Barrier relaxation
-- [ ] 3.1 Failing tests:
+- [x] 3.1 Failing tests:
   - finite-difference check of the energy gradient, covering both the
     symmetric Dirichlet term and the barrier
   - the step bound keeps every face determinant positive
@@ -52,7 +52,7 @@ has the guarantee and repair hands off to it. Tests come first in every phase
   - a disturbed layout gets closer to the reference
   - a layout whose crack sides nearly touch never gets a crossing or a flip
   - vertices outside the patch don't move
-- [ ] 3.2 Implement in `detail::`:
+- [x] 3.2 Implement in `detail::`:
   - the symmetric Dirichlet energy and gradient against the reference shape
   - the IPC barrier over vertex–segment pairs, skipping incident segments
     and those within 2 steps along the loop
@@ -60,37 +60,37 @@ has the guarantee and repair hands off to it. Tests come first in every phase
   - the step bound (the smallest positive root of each face's determinant
     quadratic, and no move larger than ε/2)
   - an Armijo line search that also rejects any step creating a crossing
-- [ ] 3.3 Public API: settings for patch rings, ε (as a fraction of h), κ,
+- [x] 3.3 Public API: settings for patch rings, ε (as a fraction of h), κ,
           and the iteration and stall limits
-- [ ] 3.4 Tune the two known issues, and record the chosen defaults in spec.md:
+- [x] 3.4 Tune the two known issues, and record the chosen defaults in spec.md:
   - the slit width set by ε
   - the seam at the patch edge (try fading the patch toward its edge)
-- [ ] 3.5 Phase checkpoint
+- [x] 3.5 Phase checkpoint
 
 ## Phase 4: Local repair
-- [ ] 4.1 Failing tests:
+- [x] 4.1 Failing tests:
   - the crack and bent-strip fixtures come out with 0 crossings and 0 flips
   - an overlap-free input is returned unchanged
   - repair that can't succeed (e.g. too few rings) reports failure
-- [ ] 4.2 Implement the prototype's steps:
+- [x] 4.2 Implement the prototype's steps:
   - find exactly overlapping boundary vertices with a point-in-face test
   - freeze midline half-planes taken from the original layout
   - apply soft constraints that stay on once added
   - run ARAP local/global on the k-ring patch, clamping cot weights
   - add a new plane for any vertex that still crosses
-- [ ] 4.3 Express the repair settings (rings, margin, weight, R) in units of
+- [x] 4.3 Express the repair settings (rings, margin, weight, R) in units of
           h, and document them
-- [ ] 4.4 Phase checkpoint
+- [x] 4.4 Phase checkpoint
 
 ## Phase 5: Integration and docs
-- [ ] 5.1 Add a convenience function that runs check, then repair, then relax
+- [x] 5.1 Add a convenience function that runs check, then repair, then relax
           on the region that moved
-- [ ] 5.2 Add an example program, e.g. `examples/src/RepairOverlap.cpp`. It
+- [x] 5.2 Add an example program, e.g. `examples/src/RepairOverlap.cpp`. It
           reads an OBJ, optionally takes a texture size for normalized UVs,
           and prints check results before and after
-- [ ] 5.3 Run the example on w55_s00 and confirm it matches the prototype
+- [x] 5.3 Run the example on w55_s00 and confirm it matches the prototype
           results. Record the timing in a Release build
-- [ ] 5.4 Add Doxygen comments, `docs/citations.bib` entries, and the new
+- [x] 5.4 Add Doxygen comments, `docs/citations.bib` entries, and the new
           header to `OpenABF.hpp` and to `public_hdrs`. Then regenerate the
           single header and run clang-format
 - [ ] 5.5 Final checkpoint, then open a PR into `develop`
