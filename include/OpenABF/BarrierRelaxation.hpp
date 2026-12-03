@@ -133,7 +133,7 @@ public:
         , reference_{reference}
         , eps_{eps}
         , kappa_{kappa}
-        , sign_{layout.orientation()}
+        , sign_{layout.chart_orientations()}
         , free_index_(layout.uv.size(), layout::kNone)
         , stiffness_{std::move(stiffness)}
     {
@@ -158,14 +158,24 @@ public:
             }
         }
         mean_area_ = faces_.empty() or not(area > T(0)) ? T(1) : area / T(faces_.size());
-        // Boundary segments and vertices on the patch
+        // Boundary segments and vertices on the patch. The rest of the
+        // boundary never moves, so it is hashed once.
         std::vector<char> onPatch(layout.uv.size(), 0);
+        std::vector<std::size_t> outer;
         for (std::size_t i = 0; i < layout.segments.size(); ++i) {
             const auto& s = layout.segments[i];
             if (touched[s.a] or touched[s.b]) {
                 segments_.push_back(i);
                 onPatch[s.a] = onPatch[s.b] = 1;
+                if (isFree[s.a] or isFree[s.b]) {
+                    moving_segments_.push_back(i);
+                }
+            } else {
+                outer.push_back(i);
             }
+        }
+        if (not outer.empty()) {
+            outer_grid_ = layout::SegmentGrid<T>(layout.uv, layout.segments, outer, T(2) * eps_);
         }
         for (std::size_t v = 0; v < onPatch.size(); ++v) {
             if (onPatch[v]) {
@@ -194,6 +204,7 @@ public:
      *
      * Skips segments at or within two steps of the vertex along its loop,
      * which are close by construction, and pairs with nothing free to move.
+     * A free vertex is also paired with the fixed boundary beyond the patch.
      */
     [[nodiscard]] auto gather_pairs(const Points& uv) const -> std::vector<Pair>
     {
@@ -207,11 +218,17 @@ public:
         for (auto p : boundary_vertices_) {
             near.clear();
             grid.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            if (free_index_[p] != layout::kNone) {
+                outer_grid_.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            }
             std::sort(near.begin(), near.end());
             near.erase(std::unique(near.begin(), near.end()), near.end());
             const auto own = layout_.vertex_segment[p];
             for (auto si : near) {
                 const auto& s = segs[si];
+                if (s.chart != layout_.vertex_chart[p]) {
+                    continue;
+                }
                 // The segment starting at p covers p and the vertex after it
                 if (layout_.loop_distance(own, si) <= 2 or
                     layout_.loop_distance(own, layout_.next_segment(si)) <= 2) {
@@ -256,8 +273,9 @@ public:
             }
             const auto& t = layout_.faces[f];
             const auto w = stiffness(f) * shape.area / mean_area_;
-            const auto e = distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
-                                                          sign_, grad ? &g : nullptr);
+            const auto e =
+                distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
+                                               sign_[layout_.face_chart(f)], grad ? &g : nullptr);
             if (e == inf) {
                 return inf;
             }
@@ -322,10 +340,30 @@ public:
         return step;
     }
 
-    /** @brief True if two boundary segments on the patch cross */
+    /**
+     * @brief True if two boundary segments on the patch cross, or one that
+     * can move crosses the fixed boundary beyond the patch. Only segments of
+     * the same chart are compared.
+     */
     [[nodiscard]] auto has_crossing(const Points& uv) const -> bool
     {
-        return layout::HasCrossing(uv, layout_.segments, segments_, T(4) * eps_);
+        const auto& segs = layout_.segments;
+        if (layout::HasCrossing(uv, segs, segments_, T(4) * eps_)) {
+            return true;
+        }
+        bool found{false};
+        for (auto si : moving_segments_) {
+            const auto& s = segs[si];
+            outer_grid_.for_each_along(uv[s.a], uv[s.b], [&](std::size_t ti) {
+                const auto& t = segs[ti];
+                found = found or (s.chart == t.chart and
+                                  layout::SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
+            });
+            if (found) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -338,7 +376,6 @@ public:
     {
         using Triplet = Eigen::Triplet<T>;
         std::vector<Triplet> triplets;
-        bool anchored{false};
         T diagonal{0};
         for (auto f : faces_) {
             const auto& shape = reference_.faces[f];
@@ -365,14 +402,12 @@ public:
                     diagonal += w;
                     if (j != layout::kNone) {
                         triplets.emplace_back(i, j, -w);
-                    } else {
-                        anchored = true;
                     }
                 }
             }
         }
-        // With nothing fixed the Laplacian is singular; nudge it
-        if (not anchored and not free_.empty()) {
+        // A chart with nothing fixed makes the Laplacian singular; nudge it
+        if (not free_.empty()) {
             const auto shift = T(1e-6) * diagonal / T(free_.size());
             for (std::size_t i = 0; i < free_.size(); ++i) {
                 triplets.emplace_back(i, i, shift);
@@ -402,8 +437,8 @@ private:
     T eps_;
     /** Barrier stiffness */
     T kappa_;
-    /** Winding of the layout */
-    T sign_;
+    /** Winding of each chart */
+    std::vector<T> sign_;
     /** Mean reference area of the patch faces */
     T mean_area_{1};
     /** Vertices that may move */
@@ -414,6 +449,10 @@ private:
     std::vector<std::size_t> faces_;
     /** Boundary segments touching those faces */
     std::vector<std::size_t> segments_;
+    /** Those of them with a free end vertex */
+    std::vector<std::size_t> moving_segments_;
+    /** The boundary segments away from the patch, which never move */
+    layout::SegmentGrid<T> outer_grid_;
     /** End vertices of those segments */
     std::vector<std::size_t> boundary_vertices_;
     /** Optional extra distortion weight per face */
@@ -456,6 +495,9 @@ struct RelaxResult {
  * The layout is read from and written to `pos[0]`, `pos[1]`. Work can be
  * limited to a patch: the seed vertices and everything fewer than `rings`
  * edges away from them. Vertices outside the patch do not move.
+ *
+ * Each chart of a mesh is relaxed on its own. Charts may wind either way and
+ * may lie on top of each other.
  *
  * The usual use is after OverlapRepair, with the shapes of the layout from
  * before the repair as the reference. The repair pushes an overlapping region
@@ -573,8 +615,9 @@ public:
      * @param mesh Flattened mesh, free of flips and boundary crossings
      * @param reference Target shapes, one per face of `mesh`
      * @throws std::invalid_argument if `reference` doesn't match the mesh
-     * @throws SolverException if the layout already flips or overlaps, or if
-     * the preconditioner can't be factored. The mesh is left unchanged.
+     * @throws SolverException if the layout already flips, overlaps or has a
+     * boundary vertex touching another part of the boundary, or if the
+     * preconditioner can't be factored. The mesh is left unchanged.
      */
     auto compute(const typename Mesh::Pointer& mesh, const Reference& reference) const -> Result
     {
@@ -590,8 +633,9 @@ public:
      * @param seeds Vertex indices at the centre of the patch
      * @throws std::invalid_argument if `reference` doesn't match the mesh or
      * a seed is not a vertex index
-     * @throws SolverException if the patch already flips or overlaps, or if
-     * the preconditioner can't be factored. The mesh is left unchanged.
+     * @throws SolverException if the patch already flips, overlaps or has a
+     * boundary vertex touching another part of the boundary, or if the
+     * preconditioner can't be factored. The mesh is left unchanged.
      */
     auto compute(const typename Mesh::Pointer& mesh, const Reference& reference,
                  const std::vector<std::size_t>& seeds) const -> Result
@@ -669,8 +713,8 @@ private:
         auto energy = problem.energy(uv, pairs, &grad);
         if (not std::isfinite(energy) or problem.has_crossing(uv)) {
             throw SolverException(
-                "BarrierRelaxation: layout must be free of flipped faces and "
-                "boundary crossings");
+                "BarrierRelaxation: layout must be free of flipped faces, "
+                "boundary crossings and boundary contact");
         }
         result.initial_energy = result.final_energy = energy;
 

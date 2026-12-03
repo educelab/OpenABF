@@ -390,6 +390,94 @@ TEST(BarrierRelaxation, CrackNeverCrossesOrFlips)
     }
 }
 
+// Only the lower lip is in the patch. The reference pulls it up through the
+// upper lip, which is fixed boundary the patch never touches.
+TEST(BarrierRelaxation, PatchDoesNotCrossBoundaryOutsideIt)
+{
+    const std::size_t rows{10}, cols{10}, crackRow{5}, crackLen{7};
+    auto mesh = ConstructCrackedGrid<Mesh>(rows, cols, crackRow, crackLen);
+    SetCrackGap(mesh, rows, cols, crackRow,
+                std::vector<double>{0.2, 0.2, -0.25, -0.25, -0.25, 0.2, 0.2});
+    const auto reference = CaptureReferenceShapes(mesh);
+    SetCrackGap(mesh, rows, cols, crackRow, std::vector<double>(crackLen, 0.08));
+    ASSERT_TRUE(CheckInjectivity(mesh).is_injective());
+    const auto before = Positions(mesh);
+
+    const std::vector<std::size_t> seeds{crackRow * cols + 2, crackRow * cols + 3,
+                                         crackRow * cols + 4};
+    BarrierRelaxation<double> relax;
+    relax.set_rings(1);
+    relax.compute(mesh, reference, seeds);
+    EXPECT_TRUE(CheckInjectivity(mesh).is_injective());
+    const auto after = Positions(mesh);
+    for (std::size_t c = 0; c < crackLen; ++c) {
+        EXPECT_EQ(after[rows * cols + c], before[rows * cols + c]) << "upper lip column " << c;
+        EXPECT_LT(after[crackRow * cols + c][1], after[rows * cols + c][1]) << "column " << c;
+    }
+}
+
+// Charts are relaxed independently: one may lie on another and wind the
+// other way
+TEST(BarrierRelaxation, ChartsDoNotInteract)
+{
+    for (const bool mirror : {false, true}) {
+        auto mesh = ConstructGrid<Mesh>(6, 6);
+        const auto first = AppendGrid(mesh, 5, 0.5f, 0.5f, mirror);
+        const auto reference = CaptureReferenceShapes(mesh);
+        const auto rest = Positions(mesh);
+        mesh->vertex(14)->pos[0] += 0.3;
+        mesh->vertex(first + 12)->pos[1] += 0.3;
+        const auto result = BarrierRelaxation<double>::Compute(mesh, reference);
+        EXPECT_LT(result.final_energy, result.initial_energy);
+        EXPECT_LT(MaxDistance(Positions(mesh), rest), 0.05);
+    }
+}
+
+// A chart that lies wholly inside the patch has nothing holding it in place.
+// It must not drift while another chart in the same patch is anchored.
+TEST(BarrierRelaxation, LooseChartInsidePatchDoesNotDrift)
+{
+    const std::size_t n{12};
+    auto mesh = Mesh::New();
+    for (std::size_t r = 0; r < n; ++r) {
+        for (std::size_t c = 0; c < n; ++c) {
+            mesh->insert_vertex(double(c), double(r), 0.0);
+        }
+    }
+    const auto tri = mesh->num_vertices();
+    mesh->insert_vertices({{20., 0., 0.}, {21., 0., 0.}, {20., 1., 0.}});
+    std::vector<std::vector<std::size_t>> faces;
+    for (std::size_t r = 0; r + 1 < n; ++r) {
+        for (std::size_t c = 0; c + 1 < n; ++c) {
+            const auto v0 = r * n + c, v1 = v0 + 1, v2 = v0 + n, v3 = v2 + 1;
+            faces.push_back({v0, v2, v1});
+            faces.push_back({v1, v2, v3});
+        }
+    }
+    faces.push_back({tri, tri + 2, tri + 1});
+    mesh->insert_faces(faces);
+    const auto reference = CaptureReferenceShapes(mesh);
+    mesh->vertex(5 * n + 5)->pos[0] += 0.3;
+    mesh->vertex(tri + 1)->pos[0] += 0.3;
+    auto centroid = [&]() {
+        std::array<double, 2> c{0, 0};
+        for (std::size_t i = 0; i < 3; ++i) {
+            c[0] += mesh->vertex(tri + i)->pos[0] / 3;
+            c[1] += mesh->vertex(tri + i)->pos[1] / 3;
+        }
+        return c;
+    };
+    const auto before = centroid();
+
+    BarrierRelaxation<double> relax;
+    relax.set_rings(3);
+    const auto result = relax.compute(mesh, reference, {5 * n + 5, tri + 1});
+    EXPECT_LT(result.final_energy, 1e-3 * result.initial_energy);
+    const auto after = centroid();
+    EXPECT_NEAR(after[0], before[0], 1e-6);
+    EXPECT_NEAR(after[1], before[1], 1e-6);
+}
+
 // With nothing fixed in the way the leftover distortion spreads evenly and
 // stops dead at the patch edge. The fade moves it away from the edge.
 TEST(BarrierRelaxation, EdgeFadeMovesDistortionAwayFromPatchEdge)
@@ -403,7 +491,7 @@ TEST(BarrierRelaxation, EdgeFadeMovesDistortionAwayFromPatchEdge)
     const auto lips = LipVertices(rows, cols, crackRow, crackLen);
     const auto layout = dl::ExtractLayout(mesh);
     const auto inPatch = dl::GrowPatch(layout, lips, rings);
-    const auto sign = layout.orientation();
+    const auto sign = layout.chart_orientations()[0];
 
     // Distortion of the faces that straddle the patch edge, and of the rest
     auto run = [&](double fade) {

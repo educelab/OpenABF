@@ -2,10 +2,12 @@
 
 /** @file */
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #include "OpenABF/Math.hpp"
@@ -46,11 +48,17 @@ struct ReferenceShapes {
  *
  * Uses all position components, so it captures a flat layout and a 3D surface
  * equally. Only edge lengths and angles are kept.
+ *
+ * @param layoutOnly If true, use only `pos[0]`, `pos[1]`: the shapes of the
+ * layout, whatever the remaining components hold
  */
 template <class MeshPtr>
-auto CaptureReferenceShapes(const MeshPtr& mesh)
+auto CaptureReferenceShapes(const MeshPtr& mesh, bool layoutOnly = false)
 {
     using T = typename std::remove_reference_t<decltype(*mesh)>::type;
+    auto inner = [&](const auto& a, const auto& b) -> T {
+        return layoutOnly ? a[0] * b[0] + a[1] * b[1] : dot(a, b);
+    };
     ReferenceShapes<T> out;
     out.faces.reserve(mesh->num_faces());
     for (const auto& f : mesh->faces()) {
@@ -58,12 +66,12 @@ auto CaptureReferenceShapes(const MeshPtr& mesh)
         const auto& p0 = e0->vertex->pos;
         const auto e1 = e0->next->vertex->pos - p0;
         const auto e2 = e0->next->next->vertex->pos - p0;
-        const auto l1sq = dot(e1, e1);
-        const auto l2sq = dot(e2, e2);
+        const auto l1sq = inner(e1, e1);
+        const auto l2sq = inner(e2, e2);
         FaceShape<T> s;
         s.x1 = std::sqrt(l1sq);
         if (s.x1 > T(0)) {
-            s.x2[0] = dot(e1, e2) / s.x1;
+            s.x2[0] = inner(e1, e2) / s.x1;
             s.x2[1] = std::sqrt(std::max(T(0), l2sq - s.x2[0] * s.x2[0]));
         }
         s.area = s.x1 * s.x2[1] / T(2);

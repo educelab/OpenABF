@@ -5473,8 +5473,9 @@ auto MergeMeshes(const std::vector<std::shared_ptr<MeshType>>& meshes) -> Merged
 /** @file */
 
 #include <array>
+#include <cmath>
 #include <cstddef>
-#include <numeric>
+#include <type_traits>
 #include <vector>
 
 // #include "OpenABF/detail/LayoutBoundary.hpp"
@@ -5490,6 +5491,7 @@ auto MergeMeshes(const std::vector<std::shared_ptr<MeshType>>& meshes) -> Merged
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -5542,13 +5544,16 @@ struct Segment {
     std::size_t b{0};
     /** Third vertex of the face on this edge */
     std::size_t third{0};
+    /** Chart the segment belongs to */
+    std::size_t chart{0};
 };
 
 /**
  * @brief Flat copy of a triangle mesh's UVs, faces and boundary
  *
  * Boundary loops follow the mesh's boundary half-edges, which run against the
- * winding of the adjacent faces.
+ * winding of the adjacent faces. Each connected component is a chart, and
+ * charts are independent: nothing here compares one chart against another.
  */
 template <typename T>
 struct Layout {
@@ -5562,6 +5567,10 @@ struct Layout {
     std::vector<std::size_t> loop_start;
     /** Per vertex: the segment that starts there, or kNone if interior */
     std::vector<std::size_t> vertex_segment;
+    /** Chart index per vertex */
+    std::vector<std::size_t> vertex_chart;
+    /** Number of charts */
+    std::size_t num_charts{0};
 
     /** @brief Number of boundary loops */
     [[nodiscard]] auto num_loops() const -> std::size_t
@@ -5615,14 +5624,30 @@ struct Layout {
         return len / static_cast<T>(segments.size());
     }
 
-    /** @brief +1 if the faces are mostly counter-clockwise, otherwise -1 */
-    [[nodiscard]] auto orientation() const -> T
+    /** @brief Chart a face belongs to */
+    [[nodiscard]] auto face_chart(std::size_t face) const -> std::size_t
     {
-        T area{0};
-        for (const auto& f : faces) {
-            area += Orient(uv[f[0]], uv[f[1]], uv[f[2]]);
+        return vertex_chart[faces[face][0]];
+    }
+
+    /**
+     * @brief Per chart: +1 if its faces are mostly counter-clockwise,
+     * otherwise -1
+     */
+    [[nodiscard]] auto chart_orientations() const -> std::vector<T>
+    {
+        std::vector<T> area(num_charts, T(0));
+        for (std::size_t f = 0; f < faces.size(); ++f) {
+            const auto& t = faces[f];
+            const auto a = Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
+            if (std::isfinite(a)) {
+                area[face_chart(f)] += a;
+            }
         }
-        return area >= T(0) ? T(1) : T(-1);
+        for (auto& a : area) {
+            a = a >= T(0) ? T(1) : T(-1);
+        }
+        return area;
     }
 };
 
@@ -5655,6 +5680,28 @@ auto ExtractLayout(const MeshPtr& mesh)
         }
         out.faces.push_back(tri);
     }
+    // Connected components become charts
+    std::vector<std::size_t> parent(out.uv.size());
+    std::iota(parent.begin(), parent.end(), std::size_t{0});
+    auto find = [&](std::size_t v) {
+        while (parent[v] != v) {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    for (const auto& t : out.faces) {
+        parent[find(t[1])] = find(t[0]);
+        parent[find(t[2])] = find(t[0]);
+    }
+    out.vertex_chart.assign(out.uv.size(), kNone);
+    for (std::size_t v = 0; v < out.uv.size(); ++v) {
+        const auto root = find(v);
+        if (out.vertex_chart[root] == kNone) {
+            out.vertex_chart[root] = out.num_charts++;
+        }
+        out.vertex_chart[v] = out.vertex_chart[root];
+    }
     out.vertex_segment.assign(out.uv.size(), kNone);
     out.loop_start.push_back(0);
     const auto loops = mesh->boundaries();
@@ -5667,6 +5714,7 @@ auto ExtractLayout(const MeshPtr& mesh)
             s.a = e->vertex->idx;
             s.b = e->next->vertex->idx;
             s.third = e->pair->prev->vertex->idx;
+            s.chart = out.vertex_chart[s.a];
             out.vertex_segment[s.a] = out.segments.size();
             out.segments.push_back(s);
         }
@@ -5696,6 +5744,9 @@ template <typename T>
 class SegmentGrid
 {
 public:
+    /** @brief An empty grid */
+    SegmentGrid() = default;
+
     /**
      * @brief Build the grid over a subset of a layout's segments
      *
@@ -5742,11 +5793,14 @@ public:
     /**
      * @brief Call fn(i) for segments in the 3x3 block of cells around p
      *
-     * Segments may repeat. Returning false from fn stops the search.
+     * Segments may repeat.
      */
     template <class Fn>
     void for_each_near(const Point<T>& p, Fn&& fn) const
     {
+        if (cells_.empty()) {
+            return;
+        }
         const auto cx = cell_of(p[0], 0);
         const auto cy = cell_of(p[1], 1);
         for (auto x = cx - 1; x <= cx + 1; ++x) {
@@ -5762,11 +5816,34 @@ public:
         }
     }
 
+    /**
+     * @brief Call fn(i) for segments sharing a cell with segment ab
+     *
+     * Finds every stored segment that intersects ab. Segments may repeat.
+     */
+    template <class Fn>
+    void for_each_along(const Point<T>& a, const Point<T>& b, Fn&& fn) const
+    {
+        if (cells_.empty()) {
+            return;
+        }
+        for_each_cell(a, b, [&](std::uint64_t k) {
+            const auto it = cells_.find(k);
+            if (it == cells_.end()) {
+                return;
+            }
+            for (auto id : it->second) {
+                fn(id);
+            }
+        });
+    }
+
 private:
-    /** Cell coordinate of x along an axis */
+    /** Cell coordinate of x along an axis. Not-a-number goes to cell 0. */
     [[nodiscard]] auto cell_of(T x, int axis) const -> std::int64_t
     {
-        return static_cast<std::int64_t>(std::floor((x - min_[axis]) / cell_));
+        const auto c = std::floor((x - min_[axis]) / cell_);
+        return std::isfinite(c) ? static_cast<std::int64_t>(c) : 0;
     }
 
     /** Hash key of a cell */
@@ -5776,8 +5853,9 @@ private:
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
     }
 
-    /** Store a segment in the cells it passes through, one column at a time */
-    void insert(std::size_t id, const Point<T>& a, const Point<T>& b)
+    /** Call fn(key) for the cells segment ab passes through, one column at a time */
+    template <class Fn>
+    void for_each_cell(const Point<T>& a, const Point<T>& b, Fn&& fn) const
     {
         const auto cx0 = cell_of(std::min(a[0], b[0]), 0);
         const auto cx1 = cell_of(std::max(a[0], b[0]), 0);
@@ -5795,15 +5873,21 @@ private:
             const auto cy0 = cell_of(std::min(ya, yb) - pad_, 1);
             const auto cy1 = cell_of(std::max(ya, yb) + pad_, 1);
             for (auto cy = cy0; cy <= cy1; ++cy) {
-                cells_[key(cx, cy)].push_back(id);
+                fn(key(cx, cy));
             }
         }
+    }
+
+    /** Store a segment in the cells it passes through */
+    void insert(std::size_t id, const Point<T>& a, const Point<T>& b)
+    {
+        for_each_cell(a, b, [&](std::uint64_t k) { cells_[k].push_back(id); });
     }
 
     /** Lower corner of the stored segments */
     Point<T> min_{std::numeric_limits<T>::max(), std::numeric_limits<T>::max()};
     /** Cell width */
-    T cell_;
+    T cell_{1};
     /** Slack added when deciding which cells a segment touches */
     T pad_{0};
     /** Segment indices per occupied cell */
@@ -5820,7 +5904,8 @@ auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
 }
 
 /**
- * @brief True if any two of the given boundary segments properly cross
+ * @brief True if any two of the given boundary segments of one chart
+ * properly cross
  *
  * Only crossings interior to both segments are detected, which is enough when
  * the caller keeps the boundary from touching itself.
@@ -5834,7 +5919,7 @@ auto HasCrossing(const std::vector<Point<T>>& uv, const std::vector<Segment>& se
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segments[i];
         const auto& t = segments[j];
-        found = found or SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
+        found = found or (s.chart == t.chart and SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
     });
     return found;
 }
@@ -5886,8 +5971,8 @@ auto PathsCrossAtPoint(const Point<T>& a1, const Point<T>& a2, const Point<T>& b
 }
 
 /**
- * @brief Find every pair of boundary segments where the boundary passes
- * through itself
+ * @brief Find every pair of boundary segments where a chart's boundary
+ * passes through itself
  *
  * Reports crossings interior to both segments, and crossings that happen
  * exactly at a vertex: a vertex lying on another segment, or on another
@@ -5930,7 +6015,7 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segs[i];
         const auto& t = segs[j];
-        if (s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
+        if (s.chart != t.chart or s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
             return;
         }
         bool hit = SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
@@ -6077,11 +6162,11 @@ struct BoundaryCrossing {
 
 /** @brief Result of CheckInjectivity */
 struct InjectivityResult {
-    /** @brief Faces wound against the majority of the layout */
+    /** @brief Faces wound against the majority of their chart */
     std::vector<std::size_t> flipped_faces;
-    /** @brief Faces with exactly zero area */
+    /** @brief Faces with exactly zero area, or with a coordinate that isn't finite */
     std::vector<std::size_t> degenerate_faces;
-    /** @brief Pairs of boundary edges that cross */
+    /** @brief Pairs of boundary edges of the same chart that cross */
     std::vector<BoundaryCrossing> crossings;
     /**
      * @brief Boundary loops that are wound like an outer boundary but aren't
@@ -6113,12 +6198,14 @@ struct InjectivityResult {
  * and that case only shows up as a crossing of the boundary.
  *
  * Boundary edges that touch or run along each other without passing through
- * are not crossings. Tests use exact floating-point comparisons with no
- * tolerance. Boundary edges are found with a grid hash, so the check runs in
- * roughly linear time.
+ * are not crossings. A boundary that passes through itself along a stretch
+ * where it runs exactly along itself is not detected either. Tests use exact
+ * floating-point comparisons with no tolerance. Boundary edges are found with
+ * a grid hash, so the check runs in roughly linear time.
  *
- * Each connected component is treated as its own chart. Overlap between
- * separate charts is not checked.
+ * Each connected component is its own chart, with its own winding and outer
+ * boundary, and is checked on its own. Overlap between separate charts is not
+ * checked, since placing charts is the job of packing.
  *
  * @throws MeshException if a face is not a triangle
  */
@@ -6133,15 +6220,15 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
     const auto& uv = layout.uv;
     result.num_boundary_loops = layout.num_loops();
 
-    // Faces
-    const auto sign = layout.orientation();
+    // Faces, each judged against the winding of its own chart
+    const auto winding = layout.chart_orientations();
     for (std::size_t f = 0; f < layout.faces.size(); ++f) {
         const auto& t = layout.faces[f];
-        const auto area = sign * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
-        if (area < T(0)) {
-            result.flipped_faces.push_back(f);
-        } else if (area == T(0)) {
+        const auto area = winding[layout.face_chart(f)] * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
+        if (not std::isfinite(area) or area == T(0)) {
             result.degenerate_faces.push_back(f);
+        } else if (area < T(0)) {
+            result.flipped_faces.push_back(f);
         }
     }
 
@@ -6152,26 +6239,11 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
         result.crossings.push_back({{s.a, s.b}, {t.a, t.b}});
     }
 
-    // Connected components, so each chart gets its own outer loop
-    std::vector<std::size_t> parent(uv.size());
-    std::iota(parent.begin(), parent.end(), std::size_t{0});
-    auto find = [&](std::size_t v) {
-        while (parent[v] != v) {
-            parent[v] = parent[parent[v]];
-            v = parent[v];
-        }
-        return v;
-    };
-    for (const auto& t : layout.faces) {
-        parent[find(t[1])] = find(t[0]);
-        parent[find(t[2])] = find(t[0]);
-    }
-
     // Loops run against the faces, so an outer loop's enclosed area has the
     // opposite sign and a hole's has the same sign. Keep the largest
     // outer-wound loop of each chart and report the rest.
-    std::vector<T> outerArea(uv.size(), T(0));
-    std::vector<std::size_t> outerLoop(uv.size(), dl::kNone);
+    std::vector<T> outerArea(layout.num_charts, T(0));
+    std::vector<std::size_t> outerLoop(layout.num_charts, dl::kNone);
     for (std::size_t l = 0; l < layout.num_loops(); ++l) {
         T area{0};
         for (auto i = layout.loop_start[l]; i < layout.loop_start[l + 1]; ++i) {
@@ -6179,11 +6251,11 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
             const auto& b = uv[layout.segments[i].b];
             area += a[0] * b[1] - b[0] * a[1];
         }
-        area *= -sign;
+        const auto chart = layout.segments[layout.loop_start[l]].chart;
+        area *= -winding[chart];
         if (not(area > T(0))) {
             continue;
         }
-        const auto chart = find(layout.segments[layout.loop_start[l]].a);
         auto inverted = l;
         if (outerLoop[chart] == dl::kNone or area > outerArea[chart]) {
             inverted = outerLoop[chart];
@@ -6228,10 +6300,12 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
 
 /** @file */
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 // #include "OpenABF/Math.hpp"
@@ -6273,11 +6347,17 @@ struct ReferenceShapes {
  *
  * Uses all position components, so it captures a flat layout and a 3D surface
  * equally. Only edge lengths and angles are kept.
+ *
+ * @param layoutOnly If true, use only `pos[0]`, `pos[1]`: the shapes of the
+ * layout, whatever the remaining components hold
  */
 template <class MeshPtr>
-auto CaptureReferenceShapes(const MeshPtr& mesh)
+auto CaptureReferenceShapes(const MeshPtr& mesh, bool layoutOnly = false)
 {
     using T = typename std::remove_reference_t<decltype(*mesh)>::type;
+    auto inner = [&](const auto& a, const auto& b) -> T {
+        return layoutOnly ? a[0] * b[0] + a[1] * b[1] : dot(a, b);
+    };
     ReferenceShapes<T> out;
     out.faces.reserve(mesh->num_faces());
     for (const auto& f : mesh->faces()) {
@@ -6285,12 +6365,12 @@ auto CaptureReferenceShapes(const MeshPtr& mesh)
         const auto& p0 = e0->vertex->pos;
         const auto e1 = e0->next->vertex->pos - p0;
         const auto e2 = e0->next->next->vertex->pos - p0;
-        const auto l1sq = dot(e1, e1);
-        const auto l2sq = dot(e2, e2);
+        const auto l1sq = inner(e1, e1);
+        const auto l2sq = inner(e2, e2);
         FaceShape<T> s;
         s.x1 = std::sqrt(l1sq);
         if (s.x1 > T(0)) {
-            s.x2[0] = dot(e1, e2) / s.x1;
+            s.x2[0] = inner(e1, e2) / s.x1;
             s.x2[1] = std::sqrt(std::max(T(0), l2sq - s.x2[0] * s.x2[0]));
         }
         s.area = s.x1 * s.x2[1] / T(2);
@@ -6518,7 +6598,7 @@ public:
         , reference_{reference}
         , eps_{eps}
         , kappa_{kappa}
-        , sign_{layout.orientation()}
+        , sign_{layout.chart_orientations()}
         , free_index_(layout.uv.size(), layout::kNone)
         , stiffness_{std::move(stiffness)}
     {
@@ -6543,14 +6623,24 @@ public:
             }
         }
         mean_area_ = faces_.empty() or not(area > T(0)) ? T(1) : area / T(faces_.size());
-        // Boundary segments and vertices on the patch
+        // Boundary segments and vertices on the patch. The rest of the
+        // boundary never moves, so it is hashed once.
         std::vector<char> onPatch(layout.uv.size(), 0);
+        std::vector<std::size_t> outer;
         for (std::size_t i = 0; i < layout.segments.size(); ++i) {
             const auto& s = layout.segments[i];
             if (touched[s.a] or touched[s.b]) {
                 segments_.push_back(i);
                 onPatch[s.a] = onPatch[s.b] = 1;
+                if (isFree[s.a] or isFree[s.b]) {
+                    moving_segments_.push_back(i);
+                }
+            } else {
+                outer.push_back(i);
             }
+        }
+        if (not outer.empty()) {
+            outer_grid_ = layout::SegmentGrid<T>(layout.uv, layout.segments, outer, T(2) * eps_);
         }
         for (std::size_t v = 0; v < onPatch.size(); ++v) {
             if (onPatch[v]) {
@@ -6579,6 +6669,7 @@ public:
      *
      * Skips segments at or within two steps of the vertex along its loop,
      * which are close by construction, and pairs with nothing free to move.
+     * A free vertex is also paired with the fixed boundary beyond the patch.
      */
     [[nodiscard]] auto gather_pairs(const Points& uv) const -> std::vector<Pair>
     {
@@ -6592,11 +6683,17 @@ public:
         for (auto p : boundary_vertices_) {
             near.clear();
             grid.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            if (free_index_[p] != layout::kNone) {
+                outer_grid_.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            }
             std::sort(near.begin(), near.end());
             near.erase(std::unique(near.begin(), near.end()), near.end());
             const auto own = layout_.vertex_segment[p];
             for (auto si : near) {
                 const auto& s = segs[si];
+                if (s.chart != layout_.vertex_chart[p]) {
+                    continue;
+                }
                 // The segment starting at p covers p and the vertex after it
                 if (layout_.loop_distance(own, si) <= 2 or
                     layout_.loop_distance(own, layout_.next_segment(si)) <= 2) {
@@ -6641,8 +6738,9 @@ public:
             }
             const auto& t = layout_.faces[f];
             const auto w = stiffness(f) * shape.area / mean_area_;
-            const auto e = distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
-                                                          sign_, grad ? &g : nullptr);
+            const auto e =
+                distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
+                                               sign_[layout_.face_chart(f)], grad ? &g : nullptr);
             if (e == inf) {
                 return inf;
             }
@@ -6707,10 +6805,30 @@ public:
         return step;
     }
 
-    /** @brief True if two boundary segments on the patch cross */
+    /**
+     * @brief True if two boundary segments on the patch cross, or one that
+     * can move crosses the fixed boundary beyond the patch. Only segments of
+     * the same chart are compared.
+     */
     [[nodiscard]] auto has_crossing(const Points& uv) const -> bool
     {
-        return layout::HasCrossing(uv, layout_.segments, segments_, T(4) * eps_);
+        const auto& segs = layout_.segments;
+        if (layout::HasCrossing(uv, segs, segments_, T(4) * eps_)) {
+            return true;
+        }
+        bool found{false};
+        for (auto si : moving_segments_) {
+            const auto& s = segs[si];
+            outer_grid_.for_each_along(uv[s.a], uv[s.b], [&](std::size_t ti) {
+                const auto& t = segs[ti];
+                found = found or (s.chart == t.chart and
+                                  layout::SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
+            });
+            if (found) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -6723,7 +6841,6 @@ public:
     {
         using Triplet = Eigen::Triplet<T>;
         std::vector<Triplet> triplets;
-        bool anchored{false};
         T diagonal{0};
         for (auto f : faces_) {
             const auto& shape = reference_.faces[f];
@@ -6750,14 +6867,12 @@ public:
                     diagonal += w;
                     if (j != layout::kNone) {
                         triplets.emplace_back(i, j, -w);
-                    } else {
-                        anchored = true;
                     }
                 }
             }
         }
-        // With nothing fixed the Laplacian is singular; nudge it
-        if (not anchored and not free_.empty()) {
+        // A chart with nothing fixed makes the Laplacian singular; nudge it
+        if (not free_.empty()) {
             const auto shift = T(1e-6) * diagonal / T(free_.size());
             for (std::size_t i = 0; i < free_.size(); ++i) {
                 triplets.emplace_back(i, i, shift);
@@ -6787,8 +6902,8 @@ private:
     T eps_;
     /** Barrier stiffness */
     T kappa_;
-    /** Winding of the layout */
-    T sign_;
+    /** Winding of each chart */
+    std::vector<T> sign_;
     /** Mean reference area of the patch faces */
     T mean_area_{1};
     /** Vertices that may move */
@@ -6799,6 +6914,10 @@ private:
     std::vector<std::size_t> faces_;
     /** Boundary segments touching those faces */
     std::vector<std::size_t> segments_;
+    /** Those of them with a free end vertex */
+    std::vector<std::size_t> moving_segments_;
+    /** The boundary segments away from the patch, which never move */
+    layout::SegmentGrid<T> outer_grid_;
     /** End vertices of those segments */
     std::vector<std::size_t> boundary_vertices_;
     /** Optional extra distortion weight per face */
@@ -6841,6 +6960,9 @@ struct RelaxResult {
  * The layout is read from and written to `pos[0]`, `pos[1]`. Work can be
  * limited to a patch: the seed vertices and everything fewer than `rings`
  * edges away from them. Vertices outside the patch do not move.
+ *
+ * Each chart of a mesh is relaxed on its own. Charts may wind either way and
+ * may lie on top of each other.
  *
  * The usual use is after OverlapRepair, with the shapes of the layout from
  * before the repair as the reference. The repair pushes an overlapping region
@@ -6958,8 +7080,9 @@ public:
      * @param mesh Flattened mesh, free of flips and boundary crossings
      * @param reference Target shapes, one per face of `mesh`
      * @throws std::invalid_argument if `reference` doesn't match the mesh
-     * @throws SolverException if the layout already flips or overlaps, or if
-     * the preconditioner can't be factored. The mesh is left unchanged.
+     * @throws SolverException if the layout already flips, overlaps or has a
+     * boundary vertex touching another part of the boundary, or if the
+     * preconditioner can't be factored. The mesh is left unchanged.
      */
     auto compute(const typename Mesh::Pointer& mesh, const Reference& reference) const -> Result
     {
@@ -6975,8 +7098,9 @@ public:
      * @param seeds Vertex indices at the centre of the patch
      * @throws std::invalid_argument if `reference` doesn't match the mesh or
      * a seed is not a vertex index
-     * @throws SolverException if the patch already flips or overlaps, or if
-     * the preconditioner can't be factored. The mesh is left unchanged.
+     * @throws SolverException if the patch already flips, overlaps or has a
+     * boundary vertex touching another part of the boundary, or if the
+     * preconditioner can't be factored. The mesh is left unchanged.
      */
     auto compute(const typename Mesh::Pointer& mesh, const Reference& reference,
                  const std::vector<std::size_t>& seeds) const -> Result
@@ -7054,8 +7178,8 @@ private:
         auto energy = problem.energy(uv, pairs, &grad);
         if (not std::isfinite(energy) or problem.has_crossing(uv)) {
             throw SolverException(
-                "BarrierRelaxation: layout must be free of flipped faces and "
-                "boundary crossings");
+                "BarrierRelaxation: layout must be free of flipped faces, "
+                "boundary crossings and boundary contact");
         }
         result.initial_energy = result.final_energy = energy;
 
@@ -7148,6 +7272,7 @@ private:
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -7211,7 +7336,9 @@ struct RepairResult {
  *
  * There is no guarantee that it finds an overlap-free layout. When it
  * doesn't, the result says so and the mesh is left as it was. Flipped faces
- * are not repaired, and ones outside the repaired region are ignored.
+ * are not repaired, and ones outside the repaired region are ignored. Each
+ * chart of a mesh is repaired on its own; charts lying on top of each other
+ * are not overlap.
  *
  * The layout is read from and written to `pos[0]`, `pos[1]`. Follow a
  * successful repair with BarrierRelaxation to remove most of the distortion
@@ -7312,7 +7439,7 @@ public:
      */
     auto compute(const typename Mesh::Pointer& mesh) const -> RepairResult
     {
-        return run(mesh, CaptureReferenceShapes(mesh));
+        return run(mesh, detail::distortion::CaptureReferenceShapes(mesh, true));
     }
 
     /**
@@ -7409,7 +7536,7 @@ private:
         }
 
         const auto orig = uv;
-        const auto sign = layout.orientation();
+        const auto sign = layout.chart_orientations();
         const auto adj = dl::BuildAdjacency(layout);
         const auto margin = margin_ * h;
 
@@ -7422,6 +7549,7 @@ private:
         std::vector<char> isSeed(uv.size(), 0);
         Patch patch;
         std::size_t lastActive{1};
+        bool retried{false};
         for (; result.iterations < max_iterations_; ++result.iterations) {
             if (result.iterations > 0) {
                 hits = dl::FindCrossings(layout);
@@ -7460,7 +7588,8 @@ private:
             }
             if (patch.free.empty()) {
                 // Nothing can move. Give crossing edges one chance at a constraint.
-                if (targets.empty() and not hits.empty() and lastActive == 0) {
+                if (targets.empty() and not hits.empty() and lastActive == 0 and not retried) {
+                    retried = true;
                     continue;
                 }
                 ++result.iterations;
@@ -7473,7 +7602,7 @@ private:
         result.crossings = hits.size();
         for (auto f : patch.faces) {
             const auto& t = layout.faces[f];
-            if (sign * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]) < T(0)) {
+            if (sign[layout.face_chart(f)] * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]) < T(0)) {
                 ++result.flipped_faces;
             }
         }
@@ -7500,7 +7629,7 @@ private:
      */
     auto find_planes(const detail::layout::Layout<T>& layout, const detail::layout::Adjacency& adj,
                      const std::vector<std::pair<std::size_t, std::size_t>>& hits, T h,
-                     T sign) const -> std::map<std::size_t, Plane>
+                     const std::vector<T>& signs) const -> std::map<std::size_t, Plane>
     {
         namespace dl = detail::layout;
         const auto& uv = layout.uv;
@@ -7536,7 +7665,7 @@ private:
             Point bestPoint{};
             bool found{false};
             grid.for_each_near(uv[v], [&](std::size_t si) {
-                if (layout.loop_distance(own, si) <= 2 or
+                if (segs[si].chart != segs[own].chart or layout.loop_distance(own, si) <= 2 or
                     layout.loop_distance(own, layout.next_segment(si)) <= 2 or
                     dot(n, segment_normal(si)) > kFacing) {
                     return;
@@ -7612,9 +7741,11 @@ private:
             }
             for (auto f : it->second) {
                 const auto& t = layout.faces[f];
-                if (t[0] == v or t[1] == v or t[2] == v) {
+                if (t[0] == v or t[1] == v or t[2] == v or
+                    layout.face_chart(f) != layout.vertex_chart[v]) {
                     continue;
                 }
+                const auto sign = signs[layout.face_chart(f)];
                 if (sign * dl::Orient(uv[t[0]], uv[t[1]], uv[v]) > T(0) and
                     sign * dl::Orient(uv[t[1]], uv[t[2]], uv[v]) > T(0) and
                     sign * dl::Orient(uv[t[2]], uv[t[0]], uv[v]) > T(0)) {
@@ -7739,7 +7870,8 @@ private:
      * each constrained vertex toward its target. Updates layout.uv.
      */
     void solve(detail::layout::Layout<T>& layout, const Reference& reference, const Patch& patch,
-               const std::vector<std::pair<std::size_t, Point>>& targets, T sign) const
+               const std::vector<std::pair<std::size_t, Point>>& targets,
+               const std::vector<T>& signs) const
     {
         namespace dl = detail::layout;
         using Matrix = Eigen::Matrix<T, Eigen::Dynamic, 2>;
@@ -7793,7 +7925,7 @@ private:
             for (std::size_t i = 0; i < patch.faces.size(); ++i) {
                 const auto f = patch.faces[i];
                 const auto& t = layout.faces[f];
-                const auto x = reference_corners(reference.faces[f], sign);
+                const auto x = reference_corners(reference.faces[f], signs[layout.face_chart(f)]);
                 // Local step: the rotation that best maps reference edges to current ones
                 T s00{0}, s01{0}, s10{0}, s11{0};
                 for (std::size_t k = 0; k < 3; ++k) {
@@ -7895,7 +8027,7 @@ auto RepairOverlaps(const typename MeshType::Pointer& mesh,
     -> RepairOverlapsResult<T>
 {
     RepairOverlapsResult<T> result;
-    const auto reference = CaptureReferenceShapes(mesh);
+    const auto reference = detail::distortion::CaptureReferenceShapes(mesh, true);
     result.repair = repair.compute(mesh, reference);
     if (result.repair.success and not result.repair.moved_vertices.empty()) {
         result.relaxation = relax.compute(mesh, reference, result.repair.moved_vertices);

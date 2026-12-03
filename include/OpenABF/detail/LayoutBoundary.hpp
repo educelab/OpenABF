@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,13 +62,16 @@ struct Segment {
     std::size_t b{0};
     /** Third vertex of the face on this edge */
     std::size_t third{0};
+    /** Chart the segment belongs to */
+    std::size_t chart{0};
 };
 
 /**
  * @brief Flat copy of a triangle mesh's UVs, faces and boundary
  *
  * Boundary loops follow the mesh's boundary half-edges, which run against the
- * winding of the adjacent faces.
+ * winding of the adjacent faces. Each connected component is a chart, and
+ * charts are independent: nothing here compares one chart against another.
  */
 template <typename T>
 struct Layout {
@@ -81,6 +85,10 @@ struct Layout {
     std::vector<std::size_t> loop_start;
     /** Per vertex: the segment that starts there, or kNone if interior */
     std::vector<std::size_t> vertex_segment;
+    /** Chart index per vertex */
+    std::vector<std::size_t> vertex_chart;
+    /** Number of charts */
+    std::size_t num_charts{0};
 
     /** @brief Number of boundary loops */
     [[nodiscard]] auto num_loops() const -> std::size_t
@@ -134,14 +142,30 @@ struct Layout {
         return len / static_cast<T>(segments.size());
     }
 
-    /** @brief +1 if the faces are mostly counter-clockwise, otherwise -1 */
-    [[nodiscard]] auto orientation() const -> T
+    /** @brief Chart a face belongs to */
+    [[nodiscard]] auto face_chart(std::size_t face) const -> std::size_t
     {
-        T area{0};
-        for (const auto& f : faces) {
-            area += Orient(uv[f[0]], uv[f[1]], uv[f[2]]);
+        return vertex_chart[faces[face][0]];
+    }
+
+    /**
+     * @brief Per chart: +1 if its faces are mostly counter-clockwise,
+     * otherwise -1
+     */
+    [[nodiscard]] auto chart_orientations() const -> std::vector<T>
+    {
+        std::vector<T> area(num_charts, T(0));
+        for (std::size_t f = 0; f < faces.size(); ++f) {
+            const auto& t = faces[f];
+            const auto a = Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
+            if (std::isfinite(a)) {
+                area[face_chart(f)] += a;
+            }
         }
-        return area >= T(0) ? T(1) : T(-1);
+        for (auto& a : area) {
+            a = a >= T(0) ? T(1) : T(-1);
+        }
+        return area;
     }
 };
 
@@ -174,6 +198,28 @@ auto ExtractLayout(const MeshPtr& mesh)
         }
         out.faces.push_back(tri);
     }
+    // Connected components become charts
+    std::vector<std::size_t> parent(out.uv.size());
+    std::iota(parent.begin(), parent.end(), std::size_t{0});
+    auto find = [&](std::size_t v) {
+        while (parent[v] != v) {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    for (const auto& t : out.faces) {
+        parent[find(t[1])] = find(t[0]);
+        parent[find(t[2])] = find(t[0]);
+    }
+    out.vertex_chart.assign(out.uv.size(), kNone);
+    for (std::size_t v = 0; v < out.uv.size(); ++v) {
+        const auto root = find(v);
+        if (out.vertex_chart[root] == kNone) {
+            out.vertex_chart[root] = out.num_charts++;
+        }
+        out.vertex_chart[v] = out.vertex_chart[root];
+    }
     out.vertex_segment.assign(out.uv.size(), kNone);
     out.loop_start.push_back(0);
     const auto loops = mesh->boundaries();
@@ -186,6 +232,7 @@ auto ExtractLayout(const MeshPtr& mesh)
             s.a = e->vertex->idx;
             s.b = e->next->vertex->idx;
             s.third = e->pair->prev->vertex->idx;
+            s.chart = out.vertex_chart[s.a];
             out.vertex_segment[s.a] = out.segments.size();
             out.segments.push_back(s);
         }
@@ -215,6 +262,9 @@ template <typename T>
 class SegmentGrid
 {
 public:
+    /** @brief An empty grid */
+    SegmentGrid() = default;
+
     /**
      * @brief Build the grid over a subset of a layout's segments
      *
@@ -261,11 +311,14 @@ public:
     /**
      * @brief Call fn(i) for segments in the 3x3 block of cells around p
      *
-     * Segments may repeat. Returning false from fn stops the search.
+     * Segments may repeat.
      */
     template <class Fn>
     void for_each_near(const Point<T>& p, Fn&& fn) const
     {
+        if (cells_.empty()) {
+            return;
+        }
         const auto cx = cell_of(p[0], 0);
         const auto cy = cell_of(p[1], 1);
         for (auto x = cx - 1; x <= cx + 1; ++x) {
@@ -281,11 +334,34 @@ public:
         }
     }
 
+    /**
+     * @brief Call fn(i) for segments sharing a cell with segment ab
+     *
+     * Finds every stored segment that intersects ab. Segments may repeat.
+     */
+    template <class Fn>
+    void for_each_along(const Point<T>& a, const Point<T>& b, Fn&& fn) const
+    {
+        if (cells_.empty()) {
+            return;
+        }
+        for_each_cell(a, b, [&](std::uint64_t k) {
+            const auto it = cells_.find(k);
+            if (it == cells_.end()) {
+                return;
+            }
+            for (auto id : it->second) {
+                fn(id);
+            }
+        });
+    }
+
 private:
-    /** Cell coordinate of x along an axis */
+    /** Cell coordinate of x along an axis. Not-a-number goes to cell 0. */
     [[nodiscard]] auto cell_of(T x, int axis) const -> std::int64_t
     {
-        return static_cast<std::int64_t>(std::floor((x - min_[axis]) / cell_));
+        const auto c = std::floor((x - min_[axis]) / cell_);
+        return std::isfinite(c) ? static_cast<std::int64_t>(c) : 0;
     }
 
     /** Hash key of a cell */
@@ -295,8 +371,9 @@ private:
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
     }
 
-    /** Store a segment in the cells it passes through, one column at a time */
-    void insert(std::size_t id, const Point<T>& a, const Point<T>& b)
+    /** Call fn(key) for the cells segment ab passes through, one column at a time */
+    template <class Fn>
+    void for_each_cell(const Point<T>& a, const Point<T>& b, Fn&& fn) const
     {
         const auto cx0 = cell_of(std::min(a[0], b[0]), 0);
         const auto cx1 = cell_of(std::max(a[0], b[0]), 0);
@@ -314,15 +391,21 @@ private:
             const auto cy0 = cell_of(std::min(ya, yb) - pad_, 1);
             const auto cy1 = cell_of(std::max(ya, yb) + pad_, 1);
             for (auto cy = cy0; cy <= cy1; ++cy) {
-                cells_[key(cx, cy)].push_back(id);
+                fn(key(cx, cy));
             }
         }
+    }
+
+    /** Store a segment in the cells it passes through */
+    void insert(std::size_t id, const Point<T>& a, const Point<T>& b)
+    {
+        for_each_cell(a, b, [&](std::uint64_t k) { cells_[k].push_back(id); });
     }
 
     /** Lower corner of the stored segments */
     Point<T> min_{std::numeric_limits<T>::max(), std::numeric_limits<T>::max()};
     /** Cell width */
-    T cell_;
+    T cell_{1};
     /** Slack added when deciding which cells a segment touches */
     T pad_{0};
     /** Segment indices per occupied cell */
@@ -339,7 +422,8 @@ auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
 }
 
 /**
- * @brief True if any two of the given boundary segments properly cross
+ * @brief True if any two of the given boundary segments of one chart
+ * properly cross
  *
  * Only crossings interior to both segments are detected, which is enough when
  * the caller keeps the boundary from touching itself.
@@ -353,7 +437,7 @@ auto HasCrossing(const std::vector<Point<T>>& uv, const std::vector<Segment>& se
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segments[i];
         const auto& t = segments[j];
-        found = found or SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
+        found = found or (s.chart == t.chart and SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
     });
     return found;
 }
@@ -405,8 +489,8 @@ auto PathsCrossAtPoint(const Point<T>& a1, const Point<T>& a2, const Point<T>& b
 }
 
 /**
- * @brief Find every pair of boundary segments where the boundary passes
- * through itself
+ * @brief Find every pair of boundary segments where a chart's boundary
+ * passes through itself
  *
  * Reports crossings interior to both segments, and crossings that happen
  * exactly at a vertex: a vertex lying on another segment, or on another
@@ -449,7 +533,7 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segs[i];
         const auto& t = segs[j];
-        if (s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
+        if (s.chart != t.chart or s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
             return;
         }
         bool hit = SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);

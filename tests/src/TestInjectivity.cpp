@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <utility>
 #include <vector>
@@ -143,6 +144,73 @@ TYPED_TEST(Injectivity, DegenerateFaceCountedSeparately)
     EXPECT_EQ(result.degenerate_faces, std::vector<std::size_t>{0});
     EXPECT_TRUE(result.crossings.empty());
     EXPECT_FALSE(result.is_injective());
+}
+
+// A face with a coordinate that isn't a number has no winding to judge
+TYPED_TEST(Injectivity, NonFiniteFaceIsNotInjective)
+{
+    using T = TypeParam;
+    for (const auto bad :
+         {std::numeric_limits<T>::quiet_NaN(), std::numeric_limits<T>::infinity()}) {
+        auto mesh = ConstructGrid<typename TestFixture::Mesh>(5, 5);
+        SetUV(mesh, 0, bad, T(0));
+        auto result = CheckInjectivity(mesh);
+        EXPECT_EQ(result.degenerate_faces, std::vector<std::size_t>{0});
+        EXPECT_TRUE(result.flipped_faces.empty());
+        EXPECT_FALSE(result.is_injective());
+    }
+}
+
+// Each chart has its own winding, so a mirrored chart is not a flipped one
+TYPED_TEST(Injectivity, ChartsAreJudgedAgainstTheirOwnWinding)
+{
+    using T = TypeParam;
+    using Mesh = typename TestFixture::Mesh;
+    const std::size_t n{4};
+    auto mesh = Mesh::New();
+    for (std::size_t chart = 0; chart < 2; ++chart) {
+        for (std::size_t r = 0; r < n; ++r) {
+            for (std::size_t c = 0; c < n; ++c) {
+                // The second chart is mirrored and set well clear of the first
+                const auto x = chart == 0 ? T(c) : T(10) - T(c);
+                mesh->insert_vertex(x, T(r), T(0));
+            }
+        }
+    }
+    std::vector<std::vector<std::size_t>> faces;
+    for (std::size_t chart = 0; chart < 2; ++chart) {
+        for (std::size_t r = 0; r + 1 < n; ++r) {
+            for (std::size_t c = 0; c + 1 < n; ++c) {
+                const auto v0 = chart * n * n + r * n + c, v1 = v0 + 1, v2 = v0 + n, v3 = v2 + 1;
+                faces.push_back({v0, v2, v1});
+                faces.push_back({v1, v2, v3});
+            }
+        }
+    }
+    mesh->insert_faces(faces);
+    auto result = CheckInjectivity(mesh);
+    EXPECT_TRUE(result.flipped_faces.empty());
+    EXPECT_TRUE(result.inverted_loops.empty());
+    EXPECT_TRUE(result.is_injective());
+
+    // Corner vertex of the mirrored chart, used only by its first face
+    const auto firstFace = 2 * (n - 1) * (n - 1);
+    SetUV(mesh, n * n, T(9.25), T(0.75));
+    result = CheckInjectivity(mesh);
+    EXPECT_EQ(result.flipped_faces, std::vector<std::size_t>{firstFace});
+}
+
+// Where charts sit relative to each other is up to packing, not this check
+TYPED_TEST(Injectivity, OverlapBetweenChartsIsNotReported)
+{
+    using Mesh = typename TestFixture::Mesh;
+    for (const bool mirror : {false, true}) {
+        auto mesh = ConstructGrid<Mesh>(4, 4);
+        AppendGrid(mesh, 4, 0.5f, 0.5f, mirror);
+        const auto result = CheckInjectivity(mesh);
+        EXPECT_TRUE(result.crossings.empty());
+        EXPECT_TRUE(result.is_injective());
+    }
 }
 
 // The lips swap sides between columns 1-2 and swap back between 3-4

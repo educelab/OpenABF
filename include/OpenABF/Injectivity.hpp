@@ -3,8 +3,9 @@
 /** @file */
 
 #include <array>
+#include <cmath>
 #include <cstddef>
-#include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "OpenABF/detail/LayoutBoundary.hpp"
@@ -22,11 +23,11 @@ struct BoundaryCrossing {
 
 /** @brief Result of CheckInjectivity */
 struct InjectivityResult {
-    /** @brief Faces wound against the majority of the layout */
+    /** @brief Faces wound against the majority of their chart */
     std::vector<std::size_t> flipped_faces;
-    /** @brief Faces with exactly zero area */
+    /** @brief Faces with exactly zero area, or with a coordinate that isn't finite */
     std::vector<std::size_t> degenerate_faces;
-    /** @brief Pairs of boundary edges that cross */
+    /** @brief Pairs of boundary edges of the same chart that cross */
     std::vector<BoundaryCrossing> crossings;
     /**
      * @brief Boundary loops that are wound like an outer boundary but aren't
@@ -58,12 +59,14 @@ struct InjectivityResult {
  * and that case only shows up as a crossing of the boundary.
  *
  * Boundary edges that touch or run along each other without passing through
- * are not crossings. Tests use exact floating-point comparisons with no
- * tolerance. Boundary edges are found with a grid hash, so the check runs in
- * roughly linear time.
+ * are not crossings. A boundary that passes through itself along a stretch
+ * where it runs exactly along itself is not detected either. Tests use exact
+ * floating-point comparisons with no tolerance. Boundary edges are found with
+ * a grid hash, so the check runs in roughly linear time.
  *
- * Each connected component is treated as its own chart. Overlap between
- * separate charts is not checked.
+ * Each connected component is its own chart, with its own winding and outer
+ * boundary, and is checked on its own. Overlap between separate charts is not
+ * checked, since placing charts is the job of packing.
  *
  * @throws MeshException if a face is not a triangle
  */
@@ -78,15 +81,15 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
     const auto& uv = layout.uv;
     result.num_boundary_loops = layout.num_loops();
 
-    // Faces
-    const auto sign = layout.orientation();
+    // Faces, each judged against the winding of its own chart
+    const auto winding = layout.chart_orientations();
     for (std::size_t f = 0; f < layout.faces.size(); ++f) {
         const auto& t = layout.faces[f];
-        const auto area = sign * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
-        if (area < T(0)) {
-            result.flipped_faces.push_back(f);
-        } else if (area == T(0)) {
+        const auto area = winding[layout.face_chart(f)] * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]);
+        if (not std::isfinite(area) or area == T(0)) {
             result.degenerate_faces.push_back(f);
+        } else if (area < T(0)) {
+            result.flipped_faces.push_back(f);
         }
     }
 
@@ -97,26 +100,11 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
         result.crossings.push_back({{s.a, s.b}, {t.a, t.b}});
     }
 
-    // Connected components, so each chart gets its own outer loop
-    std::vector<std::size_t> parent(uv.size());
-    std::iota(parent.begin(), parent.end(), std::size_t{0});
-    auto find = [&](std::size_t v) {
-        while (parent[v] != v) {
-            parent[v] = parent[parent[v]];
-            v = parent[v];
-        }
-        return v;
-    };
-    for (const auto& t : layout.faces) {
-        parent[find(t[1])] = find(t[0]);
-        parent[find(t[2])] = find(t[0]);
-    }
-
     // Loops run against the faces, so an outer loop's enclosed area has the
     // opposite sign and a hole's has the same sign. Keep the largest
     // outer-wound loop of each chart and report the rest.
-    std::vector<T> outerArea(uv.size(), T(0));
-    std::vector<std::size_t> outerLoop(uv.size(), dl::kNone);
+    std::vector<T> outerArea(layout.num_charts, T(0));
+    std::vector<std::size_t> outerLoop(layout.num_charts, dl::kNone);
     for (std::size_t l = 0; l < layout.num_loops(); ++l) {
         T area{0};
         for (auto i = layout.loop_start[l]; i < layout.loop_start[l + 1]; ++i) {
@@ -124,11 +112,11 @@ auto CheckInjectivity(const MeshPtr& mesh) -> InjectivityResult
             const auto& b = uv[layout.segments[i].b];
             area += a[0] * b[1] - b[0] * a[1];
         }
-        area *= -sign;
+        const auto chart = layout.segments[layout.loop_start[l]].chart;
+        area *= -winding[chart];
         if (not(area > T(0))) {
             continue;
         }
-        const auto chart = find(layout.segments[layout.loop_start[l]].a);
         auto inverted = l;
         if (outerLoop[chart] == dl::kNone or area > outerArea[chart]) {
             inverted = outerLoop[chart];

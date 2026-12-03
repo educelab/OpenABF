@@ -86,6 +86,8 @@ auto main(const int argc, char* argv[]) -> int
     std::vector<std::array<T, 3>> positions;
     std::vector<UV> uvs;
     std::vector<std::vector<std::size_t>> faces;
+    // Kept so the output can be written over the input
+    std::vector<std::string> lines;
     {
         std::ifstream file(inputPath);
         if (not file) {
@@ -94,6 +96,7 @@ auto main(const int argc, char* argv[]) -> int
         }
         std::string line;
         while (std::getline(file, line)) {
+            lines.push_back(line);
             std::istringstream ss(line);
             std::string tag;
             ss >> tag;
@@ -148,7 +151,13 @@ auto main(const int argc, char* argv[]) -> int
 
     std::cout << "Repairing...\n";
     start = std::chrono::steady_clock::now();
-    const auto result = OpenABF::RepairOverlaps(mesh);
+    OpenABF::RepairOverlapsResult<T> result;
+    try {
+        result = OpenABF::RepairOverlaps(mesh);
+    } catch (const OpenABF::SolverException& e) {
+        std::cerr << "Repair failed: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    }
     std::cout << " - Repair: " << (result.repair.success ? "succeeded" : "failed") << " after "
               << result.repair.iterations << " iterations, " << result.repair.moved_vertices.size()
               << " vertices moved\n";
@@ -192,18 +201,24 @@ auto main(const int argc, char* argv[]) -> int
 
     // Copy the input, replacing each vt line in order
     std::cout << "Writing mesh...\n";
-    std::ifstream in(inputPath);
     std::ofstream out(outputPath);
     out << std::setprecision(9) << std::defaultfloat;
-    std::string line;
     std::size_t next{0};
-    while (std::getline(in, line)) {
-        if (line.rfind("vt ", 0) == 0) {
+    for (const auto& line : lines) {
+        std::istringstream ss(line);
+        std::string tag;
+        ss >> tag;
+        if (tag == "vt") {
             const auto& pos = mesh->vertex(next++)->pos;
             out << "vt " << pos[0] / scaleU << " " << pos[1] / scaleV << "\n";
         } else {
             out << line << "\n";
         }
+    }
+    out.flush();
+    if (not out) {
+        std::cerr << "Cannot write " << outputPath << "\n";
+        return EXIT_FAILURE;
     }
     std::cout << "Done.\n";
     return EXIT_SUCCESS;

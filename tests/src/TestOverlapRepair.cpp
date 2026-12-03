@@ -32,6 +32,14 @@ auto OverlappingCrack() -> typename MeshType::Pointer
     return mesh;
 }
 
+/** The overlapping crack with a second chart lying across it */
+auto OverlappingCrackWith(bool mirror) -> Mesh::Pointer
+{
+    auto mesh = OverlappingCrack<Mesh>();
+    AppendGrid(mesh, 4, 2.5f, 3.5f, mirror);
+    return mesh;
+}
+
 template <class MeshPtr>
 auto Positions(const MeshPtr& mesh)
 {
@@ -160,6 +168,45 @@ TEST(OverlapRepair, OverlapFreeInputIsUnchanged)
     }
 }
 
+// Charts lying on top of each other are not overlap to repair
+TEST(OverlapRepair, OverlapBetweenChartsIsIgnored)
+{
+    auto mesh = ConstructGrid<Mesh>(6, 6);
+    AppendGrid(mesh, 4, 0.5f, 0.5f);
+    const auto before = Positions(mesh);
+    const auto result = OverlapRepair<double>::Compute(mesh);
+    EXPECT_TRUE(result.success);
+    EXPECT_EQ(result.iterations, 0u);
+    EXPECT_EQ(Positions(mesh), before);
+}
+
+// A chart lying across the overlap isn't moved and doesn't change the repair,
+// beyond its boundary edges shifting the mesh-wide mean edge length a little
+TEST(OverlapRepair, RepairLeavesOtherChartsAlone)
+{
+    auto alone = OverlappingCrack<Mesh>();
+    ASSERT_TRUE(OverlapRepair<double>::Compute(alone).success);
+    const auto expected = Positions(alone);
+
+    for (const bool mirror : {false, true}) {
+        auto mesh = OverlappingCrackWith(mirror);
+        const auto first = alone->num_vertices();
+        const auto before = Positions(mesh);
+        const auto result = OverlapRepair<double>::Compute(mesh);
+        EXPECT_TRUE(result.success);
+        const auto after = Positions(mesh);
+        for (std::size_t v = 0; v < first; ++v) {
+            EXPECT_NEAR(after[v][0], expected[v][0], 1e-3);
+            EXPECT_NEAR(after[v][1], expected[v][1], 1e-3);
+        }
+        for (std::size_t v = first; v < after.size(); ++v) {
+            EXPECT_EQ(after[v], before[v]);
+        }
+        EXPECT_TRUE(CheckInjectivity(mesh).is_injective());
+        EXPECT_TRUE(RepairOverlaps(OverlappingCrackWith(mirror)).success());
+    }
+}
+
 // A flipped face away from the overlap is not this algorithm's business
 TEST(OverlapRepair, FlipOutsidePatchDoesNotBlockRepair)
 {
@@ -228,6 +275,29 @@ TEST(RepairOverlaps, RepairsThenRelaxes)
     EXPECT_LT(result.relaxation.final_energy, result.relaxation.initial_energy);
     EXPECT_TRUE(CheckInjectivity(mesh).is_injective());
     EXPECT_LT(MaxAngleChange(before, mesh), repairOnly);
+}
+
+// The layout is pos[0], pos[1]. Whatever is left in pos[2] must not change
+// the shapes the repair and relaxation aim for.
+TEST(RepairOverlaps, IgnoresThirdCoordinate)
+{
+    auto flat = OverlappingCrack<Mesh>();
+    auto mesh = OverlappingCrack<Mesh>();
+    for (const auto& v : mesh->vertices()) {
+        v->pos[2] = 3.0 * std::sin(0.9 * v->pos[0]) * std::cos(0.7 * v->pos[1]);
+    }
+    ASSERT_TRUE(RepairOverlaps(flat).success());
+    ASSERT_TRUE(RepairOverlaps(mesh).success());
+    EXPECT_EQ(Positions(mesh), Positions(flat));
+
+    flat = OverlappingCrack<Mesh>();
+    mesh = OverlappingCrack<Mesh>();
+    for (const auto& v : mesh->vertices()) {
+        v->pos[2] = 3.0 * std::sin(0.9 * v->pos[0]) * std::cos(0.7 * v->pos[1]);
+    }
+    ASSERT_TRUE(OverlapRepair<double>::Compute(flat).success);
+    ASSERT_TRUE(OverlapRepair<double>::Compute(mesh).success);
+    EXPECT_EQ(Positions(mesh), Positions(flat));
 }
 
 TEST(RepairOverlaps, AcceptsConfiguredAlgorithms)

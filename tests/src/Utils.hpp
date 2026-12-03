@@ -246,4 +246,33 @@ auto ConstructGridWithHole(std::size_t rows, std::size_t cols, std::size_t holeR
     return mesh;
 }
 
+/**
+ * Add an n x n unit grid to a mesh as a separate chart with its corner at
+ * (x0, y0). A mirrored grid winds the other way.
+ *
+ * @return Index of the grid's first vertex
+ */
+template <class MeshPtr>
+auto AppendGrid(const MeshPtr& mesh, std::size_t n, float x0, float y0, bool mirror = false)
+    -> std::size_t
+{
+    const auto first = mesh->num_vertices();
+    for (std::size_t r = 0; r < n; ++r) {
+        for (std::size_t c = 0; c < n; ++c) {
+            const auto x = mirror ? static_cast<float>(n - 1 - c) : static_cast<float>(c);
+            mesh->insert_vertex(x0 + x, y0 + static_cast<float>(r), 0.f);
+        }
+    }
+    std::vector<std::vector<std::size_t>> faces;
+    for (std::size_t r = 0; r + 1 < n; ++r) {
+        for (std::size_t c = 0; c + 1 < n; ++c) {
+            const auto v0 = first + r * n + c, v1 = v0 + 1, v2 = v0 + n, v3 = v2 + 1;
+            faces.push_back({v0, v2, v1});
+            faces.push_back({v1, v2, v3});
+        }
+    }
+    mesh->insert_faces(faces);
+    return first;
+}
+
 }  // namespace OpenABF::tests

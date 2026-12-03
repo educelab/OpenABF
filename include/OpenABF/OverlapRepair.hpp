@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -65,7 +66,9 @@ struct RepairResult {
  *
  * There is no guarantee that it finds an overlap-free layout. When it
  * doesn't, the result says so and the mesh is left as it was. Flipped faces
- * are not repaired, and ones outside the repaired region are ignored.
+ * are not repaired, and ones outside the repaired region are ignored. Each
+ * chart of a mesh is repaired on its own; charts lying on top of each other
+ * are not overlap.
  *
  * The layout is read from and written to `pos[0]`, `pos[1]`. Follow a
  * successful repair with BarrierRelaxation to remove most of the distortion
@@ -166,7 +169,7 @@ public:
      */
     auto compute(const typename Mesh::Pointer& mesh) const -> RepairResult
     {
-        return run(mesh, CaptureReferenceShapes(mesh));
+        return run(mesh, detail::distortion::CaptureReferenceShapes(mesh, true));
     }
 
     /**
@@ -263,7 +266,7 @@ private:
         }
 
         const auto orig = uv;
-        const auto sign = layout.orientation();
+        const auto sign = layout.chart_orientations();
         const auto adj = dl::BuildAdjacency(layout);
         const auto margin = margin_ * h;
 
@@ -276,6 +279,7 @@ private:
         std::vector<char> isSeed(uv.size(), 0);
         Patch patch;
         std::size_t lastActive{1};
+        bool retried{false};
         for (; result.iterations < max_iterations_; ++result.iterations) {
             if (result.iterations > 0) {
                 hits = dl::FindCrossings(layout);
@@ -314,7 +318,8 @@ private:
             }
             if (patch.free.empty()) {
                 // Nothing can move. Give crossing edges one chance at a constraint.
-                if (targets.empty() and not hits.empty() and lastActive == 0) {
+                if (targets.empty() and not hits.empty() and lastActive == 0 and not retried) {
+                    retried = true;
                     continue;
                 }
                 ++result.iterations;
@@ -327,7 +332,7 @@ private:
         result.crossings = hits.size();
         for (auto f : patch.faces) {
             const auto& t = layout.faces[f];
-            if (sign * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]) < T(0)) {
+            if (sign[layout.face_chart(f)] * dl::Orient(uv[t[0]], uv[t[1]], uv[t[2]]) < T(0)) {
                 ++result.flipped_faces;
             }
         }
@@ -354,7 +359,7 @@ private:
      */
     auto find_planes(const detail::layout::Layout<T>& layout, const detail::layout::Adjacency& adj,
                      const std::vector<std::pair<std::size_t, std::size_t>>& hits, T h,
-                     T sign) const -> std::map<std::size_t, Plane>
+                     const std::vector<T>& signs) const -> std::map<std::size_t, Plane>
     {
         namespace dl = detail::layout;
         const auto& uv = layout.uv;
@@ -390,7 +395,7 @@ private:
             Point bestPoint{};
             bool found{false};
             grid.for_each_near(uv[v], [&](std::size_t si) {
-                if (layout.loop_distance(own, si) <= 2 or
+                if (segs[si].chart != segs[own].chart or layout.loop_distance(own, si) <= 2 or
                     layout.loop_distance(own, layout.next_segment(si)) <= 2 or
                     dot(n, segment_normal(si)) > kFacing) {
                     return;
@@ -466,9 +471,11 @@ private:
             }
             for (auto f : it->second) {
                 const auto& t = layout.faces[f];
-                if (t[0] == v or t[1] == v or t[2] == v) {
+                if (t[0] == v or t[1] == v or t[2] == v or
+                    layout.face_chart(f) != layout.vertex_chart[v]) {
                     continue;
                 }
+                const auto sign = signs[layout.face_chart(f)];
                 if (sign * dl::Orient(uv[t[0]], uv[t[1]], uv[v]) > T(0) and
                     sign * dl::Orient(uv[t[1]], uv[t[2]], uv[v]) > T(0) and
                     sign * dl::Orient(uv[t[2]], uv[t[0]], uv[v]) > T(0)) {
@@ -593,7 +600,8 @@ private:
      * each constrained vertex toward its target. Updates layout.uv.
      */
     void solve(detail::layout::Layout<T>& layout, const Reference& reference, const Patch& patch,
-               const std::vector<std::pair<std::size_t, Point>>& targets, T sign) const
+               const std::vector<std::pair<std::size_t, Point>>& targets,
+               const std::vector<T>& signs) const
     {
         namespace dl = detail::layout;
         using Matrix = Eigen::Matrix<T, Eigen::Dynamic, 2>;
@@ -647,7 +655,7 @@ private:
             for (std::size_t i = 0; i < patch.faces.size(); ++i) {
                 const auto f = patch.faces[i];
                 const auto& t = layout.faces[f];
-                const auto x = reference_corners(reference.faces[f], sign);
+                const auto x = reference_corners(reference.faces[f], signs[layout.face_chart(f)]);
                 // Local step: the rotation that best maps reference edges to current ones
                 T s00{0}, s01{0}, s10{0}, s11{0};
                 for (std::size_t k = 0; k < 3; ++k) {
@@ -749,7 +757,7 @@ auto RepairOverlaps(const typename MeshType::Pointer& mesh,
     -> RepairOverlapsResult<T>
 {
     RepairOverlapsResult<T> result;
-    const auto reference = CaptureReferenceShapes(mesh);
+    const auto reference = detail::distortion::CaptureReferenceShapes(mesh, true);
     result.repair = repair.compute(mesh, reference);
     if (result.repair.success and not result.repair.moved_vertices.empty()) {
         result.relaxation = relax.compute(mesh, reference, result.repair.moved_vertices);
