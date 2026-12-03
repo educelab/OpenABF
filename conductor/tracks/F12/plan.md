@@ -93,4 +93,4 @@ has the guarantee and repair hands off to it. Tests come first in every phase
 - [x] 5.4 Add Doxygen comments, `docs/citations.bib` entries, and the new
           header to `OpenABF.hpp` and to `public_hdrs`. Then regenerate the
           single header and run clang-format
-- [ ] 5.5 Final checkpoint, then open a PR into `develop`
+- [x] 5.5 Final checkpoint, then open a PR into `develop`

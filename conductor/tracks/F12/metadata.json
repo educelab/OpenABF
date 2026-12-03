@@ -10,11 +10,11 @@
   "current_task": "5.5",
   "phases": {
     "total": 6,
-    "completed": 5
+    "completed": 6
   },
   "tasks": {
     "total": 25,
-    "completed": 24
+    "completed": 25
   },
   "commits": [
     "d139cc7: docs(conductor): Add F12 track and Phase 1 design decisions (#105)",
@@ -28,6 +28,8 @@
     "1dfc1a3: feat: Add OverlapRepair and the RepairOverlaps pipeline (F12)",
     "6c4a0d9: docs: Add overlap repair example tool (F12)",
     "5714f90: feat: Fade the relaxation patch toward its edge and tune defaults (F12)",
-    "34c1603: docs: Document overlap repair in README, examples and citations (F12)"
-  ]
+    "34c1603: docs: Document overlap repair in README, examples and citations (F12)",
+    "f1c9e87: docs(conductor): Record F12 tuning, results and progress"
+  ],
+  "pull_request": "https://github.com/educelab/OpenABF/pull/106"
 }
