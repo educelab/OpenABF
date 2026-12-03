@@ -129,17 +129,24 @@ struct Layout {
         return std::min(d, n - d);
     }
 
-    /** @brief Mean boundary segment length */
-    [[nodiscard]] auto mean_boundary_edge() const -> T
+    /**
+     * @brief Mean boundary segment length of each chart
+     *
+     * This is a chart's length scale, so charts of different resolution are
+     * each measured in their own units.
+     */
+    [[nodiscard]] auto chart_boundary_edges() const -> std::vector<T>
     {
-        if (segments.empty()) {
-            return T(0);
-        }
-        T len{0};
+        std::vector<T> len(num_charts, T(0));
+        std::vector<std::size_t> count(num_charts, 0);
         for (const auto& s : segments) {
-            len += std::hypot(uv[s.b][0] - uv[s.a][0], uv[s.b][1] - uv[s.a][1]);
+            len[s.chart] += std::hypot(uv[s.b][0] - uv[s.a][0], uv[s.b][1] - uv[s.a][1]);
+            ++count[s.chart];
         }
-        return len / static_cast<T>(segments.size());
+        for (std::size_t c = 0; c < num_charts; ++c) {
+            len[c] = count[c] > 0 ? len[c] / static_cast<T>(count[c]) : T(0);
+        }
+        return len;
     }
 
     /** @brief Chart a face belongs to */
@@ -412,6 +419,67 @@ private:
     std::unordered_map<std::uint64_t, std::vector<std::size_t>> cells_;
 };
 
+/** @brief One SegmentGrid per chart, each with its own cell width */
+template <typename T>
+class ChartGrids
+{
+public:
+    /** @brief No grids */
+    ChartGrids() = default;
+
+    /**
+     * @param uv Vertex positions
+     * @param segments All boundary segments
+     * @param ids Indices into `segments` to store
+     * @param cells Cell width per chart
+     */
+    ChartGrids(const std::vector<Point<T>>& uv, const std::vector<Segment>& segments,
+               const std::vector<std::size_t>& ids, const std::vector<T>& cells)
+    {
+        std::vector<std::vector<std::size_t>> byChart(cells.size());
+        for (auto id : ids) {
+            byChart[segments[id].chart].push_back(id);
+        }
+        grids_.resize(cells.size());
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            if (not byChart[c].empty()) {
+                grids_[c] = SegmentGrid<T>(uv, segments, byChart[c], cells[c]);
+            }
+        }
+    }
+
+    /** @brief Call fn(i, j) for same-chart segment pairs sharing a cell */
+    template <class Fn>
+    void for_each_pair(Fn&& fn) const
+    {
+        for (const auto& g : grids_) {
+            g.for_each_pair(fn);
+        }
+    }
+
+    /** @brief SegmentGrid::for_each_near on one chart's grid */
+    template <class Fn>
+    void for_each_near(std::size_t chart, const Point<T>& p, Fn&& fn) const
+    {
+        if (chart < grids_.size()) {
+            grids_[chart].for_each_near(p, fn);
+        }
+    }
+
+    /** @brief SegmentGrid::for_each_along on one chart's grid */
+    template <class Fn>
+    void for_each_along(std::size_t chart, const Point<T>& a, const Point<T>& b, Fn&& fn) const
+    {
+        if (chart < grids_.size()) {
+            grids_[chart].for_each_along(a, b, fn);
+        }
+    }
+
+private:
+    /** One grid per chart */
+    std::vector<SegmentGrid<T>> grids_;
+};
+
 /** @brief List every segment index of a layout */
 template <typename T>
 auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
@@ -430,14 +498,14 @@ auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
  */
 template <typename T>
 auto HasCrossing(const std::vector<Point<T>>& uv, const std::vector<Segment>& segments,
-                 const std::vector<std::size_t>& ids, T cell) -> bool
+                 const std::vector<std::size_t>& ids, const std::vector<T>& cells) -> bool
 {
-    SegmentGrid<T> grid(uv, segments, ids, cell);
+    ChartGrids<T> grid(uv, segments, ids, cells);
     bool found{false};
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segments[i];
         const auto& t = segments[j];
-        found = found or (s.chart == t.chart and SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
+        found = found or SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
     });
     return found;
 }
@@ -529,11 +597,15 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     };
 
     std::vector<std::pair<std::size_t, std::size_t>> hits;
-    SegmentGrid<T> grid(uv, segs, AllSegments(layout), T(2) * layout.mean_boundary_edge());
+    auto cells = layout.chart_boundary_edges();
+    for (auto& c : cells) {
+        c *= T(2);
+    }
+    ChartGrids<T> grid(uv, segs, AllSegments(layout), cells);
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segs[i];
         const auto& t = segs[j];
-        if (s.chart != t.chart or s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
+        if (s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
             return;
         }
         bool hit = SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);

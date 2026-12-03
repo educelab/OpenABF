@@ -126,7 +126,7 @@ winding.
   failure is an expected outcome of a heuristic. Solver and mesh errors still
   throw `SolverException` / `MeshException`.
 - Distances (barrier ε, repair margin and radius) are given as fractions of
-  h, the mean boundary edge length of the layout.
+  h, the mean boundary edge length of the chart they apply to.
 
 ### Header layout (1.3)
 | Header | Contents |
@@ -256,7 +256,8 @@ on the written OBJ.
   Decided in Phase 1: per-face shapes captured from the pre-repair layout
   (see Design Decisions).
 - **Metric space.** Distances (barrier ε, repair margin) are scaled by the
-  mean boundary edge length h, so they don't depend on units. The prototype
+  mean boundary edge length h of each chart, so they don't depend on units
+  or on the resolution of other charts in the mesh. The prototype
   showed that working in non-uniformly scaled UV space distorts the result.
 - **Solvers.**
   - Relaxation preconditions with the cotangent Laplacian, prefactored once

@@ -5611,17 +5611,24 @@ struct Layout {
         return std::min(d, n - d);
     }
 
-    /** @brief Mean boundary segment length */
-    [[nodiscard]] auto mean_boundary_edge() const -> T
+    /**
+     * @brief Mean boundary segment length of each chart
+     *
+     * This is a chart's length scale, so charts of different resolution are
+     * each measured in their own units.
+     */
+    [[nodiscard]] auto chart_boundary_edges() const -> std::vector<T>
     {
-        if (segments.empty()) {
-            return T(0);
-        }
-        T len{0};
+        std::vector<T> len(num_charts, T(0));
+        std::vector<std::size_t> count(num_charts, 0);
         for (const auto& s : segments) {
-            len += std::hypot(uv[s.b][0] - uv[s.a][0], uv[s.b][1] - uv[s.a][1]);
+            len[s.chart] += std::hypot(uv[s.b][0] - uv[s.a][0], uv[s.b][1] - uv[s.a][1]);
+            ++count[s.chart];
         }
-        return len / static_cast<T>(segments.size());
+        for (std::size_t c = 0; c < num_charts; ++c) {
+            len[c] = count[c] > 0 ? len[c] / static_cast<T>(count[c]) : T(0);
+        }
+        return len;
     }
 
     /** @brief Chart a face belongs to */
@@ -5894,6 +5901,67 @@ private:
     std::unordered_map<std::uint64_t, std::vector<std::size_t>> cells_;
 };
 
+/** @brief One SegmentGrid per chart, each with its own cell width */
+template <typename T>
+class ChartGrids
+{
+public:
+    /** @brief No grids */
+    ChartGrids() = default;
+
+    /**
+     * @param uv Vertex positions
+     * @param segments All boundary segments
+     * @param ids Indices into `segments` to store
+     * @param cells Cell width per chart
+     */
+    ChartGrids(const std::vector<Point<T>>& uv, const std::vector<Segment>& segments,
+               const std::vector<std::size_t>& ids, const std::vector<T>& cells)
+    {
+        std::vector<std::vector<std::size_t>> byChart(cells.size());
+        for (auto id : ids) {
+            byChart[segments[id].chart].push_back(id);
+        }
+        grids_.resize(cells.size());
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            if (not byChart[c].empty()) {
+                grids_[c] = SegmentGrid<T>(uv, segments, byChart[c], cells[c]);
+            }
+        }
+    }
+
+    /** @brief Call fn(i, j) for same-chart segment pairs sharing a cell */
+    template <class Fn>
+    void for_each_pair(Fn&& fn) const
+    {
+        for (const auto& g : grids_) {
+            g.for_each_pair(fn);
+        }
+    }
+
+    /** @brief SegmentGrid::for_each_near on one chart's grid */
+    template <class Fn>
+    void for_each_near(std::size_t chart, const Point<T>& p, Fn&& fn) const
+    {
+        if (chart < grids_.size()) {
+            grids_[chart].for_each_near(p, fn);
+        }
+    }
+
+    /** @brief SegmentGrid::for_each_along on one chart's grid */
+    template <class Fn>
+    void for_each_along(std::size_t chart, const Point<T>& a, const Point<T>& b, Fn&& fn) const
+    {
+        if (chart < grids_.size()) {
+            grids_[chart].for_each_along(a, b, fn);
+        }
+    }
+
+private:
+    /** One grid per chart */
+    std::vector<SegmentGrid<T>> grids_;
+};
+
 /** @brief List every segment index of a layout */
 template <typename T>
 auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
@@ -5912,14 +5980,14 @@ auto AllSegments(const Layout<T>& layout) -> std::vector<std::size_t>
  */
 template <typename T>
 auto HasCrossing(const std::vector<Point<T>>& uv, const std::vector<Segment>& segments,
-                 const std::vector<std::size_t>& ids, T cell) -> bool
+                 const std::vector<std::size_t>& ids, const std::vector<T>& cells) -> bool
 {
-    SegmentGrid<T> grid(uv, segments, ids, cell);
+    ChartGrids<T> grid(uv, segments, ids, cells);
     bool found{false};
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segments[i];
         const auto& t = segments[j];
-        found = found or (s.chart == t.chart and SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
+        found = found or SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
     });
     return found;
 }
@@ -6011,11 +6079,15 @@ auto FindCrossings(const Layout<T>& layout) -> std::vector<std::pair<std::size_t
     };
 
     std::vector<std::pair<std::size_t, std::size_t>> hits;
-    SegmentGrid<T> grid(uv, segs, AllSegments(layout), T(2) * layout.mean_boundary_edge());
+    auto cells = layout.chart_boundary_edges();
+    for (auto& c : cells) {
+        c *= T(2);
+    }
+    ChartGrids<T> grid(uv, segs, AllSegments(layout), cells);
     grid.for_each_pair([&](std::size_t i, std::size_t j) {
         const auto& s = segs[i];
         const auto& t = segs[j];
-        if (s.chart != t.chart or s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
+        if (s.a == t.a or s.a == t.b or s.b == t.a or s.b == t.b) {
             return;
         }
         bool hit = SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
@@ -6588,15 +6660,16 @@ public:
      * @param layout The layout. Must outlive the problem.
      * @param reference Target shape per face. Must outlive the problem.
      * @param isFree Per vertex, non-zero if the vertex may move
-     * @param eps Barrier width
+     * @param eps Barrier width per chart
      * @param kappa Barrier stiffness
      * @param stiffness Optional extra distortion weight per face
      */
     Problem(const layout::Layout<T>& layout, const ReferenceShapes<T>& reference,
-            const std::vector<char>& isFree, T eps, T kappa, std::vector<T> stiffness = {})
+            const std::vector<char>& isFree, std::vector<T> eps, T kappa,
+            std::vector<T> stiffness = {})
         : layout_{layout}
         , reference_{reference}
-        , eps_{eps}
+        , eps_{std::move(eps)}
         , kappa_{kappa}
         , sign_{layout.chart_orientations()}
         , free_index_(layout.uv.size(), layout::kNone)
@@ -6608,9 +6681,11 @@ public:
                 free_.push_back(v);
             }
         }
-        // Faces with a free vertex, weighted by their share of the patch area
+        // Faces with a free vertex, weighted by their share of their chart's
+        // part of the patch
         std::vector<char> touched(layout.uv.size(), 0);
-        T area{0};
+        std::vector<T> area(layout.num_charts, T(0));
+        std::vector<std::size_t> count(layout.num_charts, 0);
         for (std::size_t f = 0; f < layout.faces.size(); ++f) {
             const auto& t = layout.faces[f];
             if (not(isFree[t[0]] or isFree[t[1]] or isFree[t[2]])) {
@@ -6618,11 +6693,17 @@ public:
             }
             faces_.push_back(f);
             touched[t[0]] = touched[t[1]] = touched[t[2]] = 1;
+            ++count[layout.face_chart(f)];
             if (reference.faces[f].valid) {
-                area += reference.faces[f].area;
+                area[layout.face_chart(f)] += reference.faces[f].area;
             }
         }
-        mean_area_ = faces_.empty() or not(area > T(0)) ? T(1) : area / T(faces_.size());
+        mean_area_.assign(layout.num_charts, T(1));
+        for (std::size_t c = 0; c < layout.num_charts; ++c) {
+            if (area[c] > T(0)) {
+                mean_area_[c] = area[c] / T(count[c]);
+            }
+        }
         // Boundary segments and vertices on the patch. The rest of the
         // boundary never moves, so it is hashed once.
         std::vector<char> onPatch(layout.uv.size(), 0);
@@ -6639,9 +6720,7 @@ public:
                 outer.push_back(i);
             }
         }
-        if (not outer.empty()) {
-            outer_grid_ = layout::SegmentGrid<T>(layout.uv, layout.segments, outer, T(2) * eps_);
-        }
+        outer_grid_ = layout::ChartGrids<T>(layout.uv, layout.segments, outer, widths(T(2)));
         for (std::size_t v = 0; v < onPatch.size(); ++v) {
             if (onPatch[v]) {
                 boundary_vertices_.push_back(v);
@@ -6678,22 +6757,20 @@ public:
             return pairs;
         }
         const auto& segs = layout_.segments;
-        layout::SegmentGrid<T> grid(uv, segs, segments_, T(2) * eps_);
+        layout::ChartGrids<T> grid(uv, segs, segments_, widths(T(2)));
         std::vector<std::size_t> near;
         for (auto p : boundary_vertices_) {
             near.clear();
-            grid.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+            const auto chart = layout_.vertex_chart[p];
+            grid.for_each_near(chart, uv[p], [&](std::size_t s) { near.push_back(s); });
             if (free_index_[p] != layout::kNone) {
-                outer_grid_.for_each_near(uv[p], [&](std::size_t s) { near.push_back(s); });
+                outer_grid_.for_each_near(chart, uv[p], [&](std::size_t s) { near.push_back(s); });
             }
             std::sort(near.begin(), near.end());
             near.erase(std::unique(near.begin(), near.end()), near.end());
             const auto own = layout_.vertex_segment[p];
             for (auto si : near) {
                 const auto& s = segs[si];
-                if (s.chart != layout_.vertex_chart[p]) {
-                    continue;
-                }
                 // The segment starting at p covers p and the vertex after it
                 if (layout_.loop_distance(own, si) <= 2 or
                     layout_.loop_distance(own, layout_.next_segment(si)) <= 2) {
@@ -6737,7 +6814,7 @@ public:
                 continue;
             }
             const auto& t = layout_.faces[f];
-            const auto w = stiffness(f) * shape.area / mean_area_;
+            const auto w = stiffness(f) * shape.area / mean_area_[layout_.face_chart(f)];
             const auto e =
                 distortion::SymmetricDirichlet(shape, Tri{uv[t[0]], uv[t[1]], uv[t[2]]},
                                                sign_[layout_.face_chart(f)], grad ? &g : nullptr);
@@ -6754,7 +6831,7 @@ public:
         T barrier{0};
         for (const auto& pr : pairs) {
             const auto& s = layout_.segments[pr.s];
-            const auto e = Barrier(uv[pr.p], uv[s.a], uv[s.b], eps_, grad ? &g : nullptr);
+            const auto e = Barrier(uv[pr.p], uv[s.a], uv[s.b], eps_[s.chart], grad ? &g : nullptr);
             if (e == inf) {
                 return inf;
             }
@@ -6777,19 +6854,23 @@ public:
      * @brief Longest step along `dir` that is safe to try
      *
      * Stays short of flipping any patch face, and moves no vertex further
-     * than half the barrier width so no pair can skip past its barrier.
+     * than half its chart's barrier width so no pair can skip past its
+     * barrier.
      */
     auto max_step(const Points& uv, const Gradient& dir) const -> T
     {
         using Tri = std::array<layout::Point<T>, 3>;
-        T maxMove{0};
+        auto step = std::numeric_limits<T>::infinity();
         for (Eigen::Index i = 0; i < dir.rows(); ++i) {
-            maxMove = std::max(maxMove, std::hypot(dir(i, 0), dir(i, 1)));
+            const auto len = std::hypot(dir(i, 0), dir(i, 1));
+            if (len > T(0)) {
+                const auto eps = eps_[layout_.vertex_chart[free_[static_cast<std::size_t>(i)]]];
+                step = std::min(step, T(0.5) * eps / len);
+            }
         }
-        if (not(maxMove > T(0))) {
+        if (not std::isfinite(step)) {
             return T(0);
         }
-        auto step = T(0.5) * eps_ / maxMove;
         auto move = [&](std::size_t v) {
             const auto i = free_index_[v];
             return i == layout::kNone ? layout::Point<T>{T(0), T(0)}
@@ -6813,16 +6894,15 @@ public:
     [[nodiscard]] auto has_crossing(const Points& uv) const -> bool
     {
         const auto& segs = layout_.segments;
-        if (layout::HasCrossing(uv, segs, segments_, T(4) * eps_)) {
+        if (layout::HasCrossing(uv, segs, segments_, widths(T(4)))) {
             return true;
         }
         bool found{false};
         for (auto si : moving_segments_) {
             const auto& s = segs[si];
-            outer_grid_.for_each_along(uv[s.a], uv[s.b], [&](std::size_t ti) {
+            outer_grid_.for_each_along(s.chart, uv[s.a], uv[s.b], [&](std::size_t ti) {
                 const auto& t = segs[ti];
-                found = found or (s.chart == t.chart and
-                                  layout::SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]));
+                found = found or layout::SegmentsCross(uv[s.a], uv[s.b], uv[t.a], uv[t.b]);
             });
             if (found) {
                 return true;
@@ -6855,7 +6935,9 @@ public:
                 const auto dot = (a[0] - o[0]) * (b[0] - o[0]) + (a[1] - o[1]) * (b[1] - o[1]);
                 const auto cot =
                     shape.valid ? std::clamp(dot / std::max(cross, kTiny), T(1e-3), T(1e2)) : T(1);
-                const auto w = stiffness(f) * cot;
+                // Matches the energy's weighting, so charts of different size
+                // are each preconditioned at their own scale
+                const auto w = stiffness(f) * cot / mean_area_[layout_.face_chart(f)];
                 const std::array<std::size_t, 2> edge{t[(k + 1) % 3], t[(k + 2) % 3]};
                 for (std::size_t side = 0; side < 2; ++side) {
                     const auto i = free_index_[edge[side]];
@@ -6888,6 +6970,16 @@ private:
     /** Floor for a denominator */
     static constexpr T kTiny = std::numeric_limits<T>::min();
 
+    /** Each chart's barrier width times `factor` */
+    [[nodiscard]] auto widths(T factor) const -> std::vector<T>
+    {
+        auto out = eps_;
+        for (auto& w : out) {
+            w *= factor;
+        }
+        return out;
+    }
+
     /** Extra distortion weight of a face */
     [[nodiscard]] auto stiffness(std::size_t f) const -> T
     {
@@ -6898,14 +6990,14 @@ private:
     const layout::Layout<T>& layout_;
     /** Target shape per face */
     const ReferenceShapes<T>& reference_;
-    /** Barrier width */
-    T eps_;
+    /** Barrier width per chart */
+    std::vector<T> eps_;
     /** Barrier stiffness */
     T kappa_;
     /** Winding of each chart */
     std::vector<T> sign_;
-    /** Mean reference area of the patch faces */
-    T mean_area_{1};
+    /** Per chart: mean reference area of its patch faces */
+    std::vector<T> mean_area_;
     /** Vertices that may move */
     std::vector<std::size_t> free_;
     /** Per vertex: its position in free_, or kNone */
@@ -6917,7 +7009,7 @@ private:
     /** Those of them with a free end vertex */
     std::vector<std::size_t> moving_segments_;
     /** The boundary segments away from the patch, which never move */
-    layout::SegmentGrid<T> outer_grid_;
+    layout::ChartGrids<T> outer_grid_;
     /** End vertices of those segments */
     std::vector<std::size_t> boundary_vertices_;
     /** Optional extra distortion weight per face */
@@ -6998,7 +7090,7 @@ public:
 
     /**
      * @brief Set the distance at which the boundary starts to repel itself,
-     * as a fraction of the layout's mean boundary edge length
+     * as a fraction of the mean boundary edge length of the chart it applies to
      *
      * Parts of the boundary closer than this are pushed apart, so a crack
      * whose sides nearly touch ends up open by somewhat more than half this
@@ -7163,12 +7255,20 @@ private:
                 }
             }
         }
-        const auto eps = barrier_width_ * layout.mean_boundary_edge();
-        const Problem problem(layout, reference, isFree, eps, barrier_stiffness_,
+        // Each chart's barrier is sized by its own boundary edges. A chart
+        // with no length to its boundary is left alone.
+        auto eps = layout.chart_boundary_edges();
+        for (auto& e : eps) {
+            e *= barrier_width_;
+        }
+        for (std::size_t v = 0; v < isFree.size(); ++v) {
+            isFree[v] = isFree[v] and eps[layout.vertex_chart[v]] > T(0) ? 1 : 0;
+        }
+        const Problem problem(layout, reference, isFree, std::move(eps), barrier_stiffness_,
                               std::move(stiffness));
         const auto& free = problem.free_vertices();
         Result result;
-        if (free.empty() or not(eps > T(0))) {
+        if (free.empty()) {
             return result;
         }
 
@@ -7371,7 +7471,7 @@ public:
 
     /**
      * @brief Set the gap to open between overlapping sides, as a fraction of
-     * the layout's mean boundary edge length
+     * the mean boundary edge length of the chart it applies to
      *
      * @throws std::invalid_argument if not positive
      */
@@ -7406,7 +7506,7 @@ public:
 
     /**
      * @brief Set how far to look for the facing side of an overlap, as a
-     * multiple of the layout's mean boundary edge length
+     * multiple of the mean boundary edge length of the chart it applies to
      *
      * Must be larger than the deepest overlap to be repaired.
      *
@@ -7527,9 +7627,15 @@ private:
         RepairResult result;
         auto layout = dl::ExtractLayout(mesh);
         auto& uv = layout.uv;
-        const auto h = layout.mean_boundary_edge();
+        // Lengths are in units of each chart's own mean boundary edge
+        const auto hs = layout.chart_boundary_edges();
+        auto h = [&](std::size_t v) { return hs[layout.vertex_chart[v]]; };
         auto hits = dl::FindCrossings(layout);
-        if (hits.empty() or not(h > T(0))) {
+        bool degenerate{false};
+        for (const auto& hit : hits) {
+            degenerate = degenerate or not(hs[layout.segments[hit.first].chart] > T(0));
+        }
+        if (hits.empty() or degenerate) {
             result.success = hits.empty();
             result.crossings = hits.size();
             return result;
@@ -7538,11 +7644,10 @@ private:
         const auto orig = uv;
         const auto sign = layout.chart_orientations();
         const auto adj = dl::BuildAdjacency(layout);
-        const auto margin = margin_ * h;
 
-        auto planes = find_planes(layout, adj, hits, h, sign);
+        auto planes = find_planes(layout, adj, hits, hs, sign);
         auto slack = [&](std::size_t v, const Plane& pl) {
-            return dot(sub(uv[v], pl.origin), pl.normal) - T(0.5) * margin;
+            return dot(sub(uv[v], pl.origin), pl.normal) - T(0.5) * margin_ * h(v);
         };
 
         std::vector<std::size_t> seeds;
@@ -7570,7 +7675,7 @@ private:
                     continue;
                 }
                 // Aim a little past the line so the vertex settles behind it
-                const auto push = std::max(T(0), T(0.25) * margin - s);
+                const auto push = std::max(T(0), T(0.25) * margin_ * h(v) - s);
                 targets.emplace_back(
                     v, Point{uv[v][0] + push * pl.normal[0], uv[v][1] + push * pl.normal[1]});
                 if (not isSeed[v]) {
@@ -7611,9 +7716,9 @@ private:
             return result;
         }
 
-        const auto tol = std::max(T(1e-6), T(100) * std::numeric_limits<T>::epsilon()) * h;
+        const auto tol = std::max(T(1e-6), T(100) * std::numeric_limits<T>::epsilon());
         for (auto v : patch.free) {
-            if (std::hypot(uv[v][0] - orig[v][0], uv[v][1] - orig[v][1]) > tol) {
+            if (std::hypot(uv[v][0] - orig[v][0], uv[v][1] - orig[v][1]) > tol * h(v)) {
                 result.moved_vertices.push_back(v);
             } else {
                 uv[v] = orig[v];
@@ -7628,13 +7733,17 @@ private:
      * the facing stretch of boundary, with its own inward normal.
      */
     auto find_planes(const detail::layout::Layout<T>& layout, const detail::layout::Adjacency& adj,
-                     const std::vector<std::pair<std::size_t, std::size_t>>& hits, T h,
-                     const std::vector<T>& signs) const -> std::map<std::size_t, Plane>
+                     const std::vector<std::pair<std::size_t, std::size_t>>& hits,
+                     const std::vector<T>& hs, const std::vector<T>& signs) const
+        -> std::map<std::size_t, Plane>
     {
         namespace dl = detail::layout;
         const auto& uv = layout.uv;
         const auto& segs = layout.segments;
-        const auto radius = search_radius_ * h;
+        auto radii = hs;
+        for (auto& r : radii) {
+            r *= search_radius_;
+        }
 
         // Unit normal of a boundary segment, pointing into the mesh
         auto segment_normal = [&](std::size_t si) -> Point {
@@ -7657,15 +7766,15 @@ private:
 
         // Closest facing segment within the search radius
         std::map<std::size_t, Plane> planes;
-        const dl::SegmentGrid<T> grid(uv, segs, dl::AllSegments(layout), radius);
+        const dl::ChartGrids<T> grid(uv, segs, dl::AllSegments(layout), radii);
         for (std::size_t own = 0; own < segs.size(); ++own) {
             const auto v = segs[own].a;
             const auto n = vertex_normal(own);
-            auto best = radius;
+            auto best = radii[segs[own].chart];
             Point bestPoint{};
             bool found{false};
-            grid.for_each_near(uv[v], [&](std::size_t si) {
-                if (segs[si].chart != segs[own].chart or layout.loop_distance(own, si) <= 2 or
+            grid.for_each_near(segs[own].chart, uv[v], [&](std::size_t si) {
+                if (layout.loop_distance(own, si) <= 2 or
                     layout.loop_distance(own, layout.next_segment(si)) <= 2 or
                     dot(n, segment_normal(si)) > kFacing) {
                     return;
@@ -7698,15 +7807,18 @@ private:
         const auto region = dl::GrowPatch(adj, candidates, rings);
         std::vector<char> faceSeen(layout.faces.size(), 0);
         std::unordered_map<std::uint64_t, std::vector<std::size_t>> faceGrid;
-        const auto cell = T(2) * h;
-        auto key = [&](const Point& p) {
+        // Cells are sized per chart. Charts may share a hash key, which only
+        // costs a few extra candidates.
+        auto key = [&](const Point& p, std::size_t chart) {
+            const auto cell = T(2) * hs[chart];
             const auto x = static_cast<std::int64_t>(std::floor(p[0] / cell));
             const auto y = static_cast<std::int64_t>(std::floor(p[1] / cell));
             return std::pair{x, y};
         };
-        auto hash = [](std::int64_t x, std::int64_t y) {
-            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
-                   static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
+        auto hash = [](std::int64_t x, std::int64_t y, std::size_t chart) {
+            const auto xy = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
+            return xy ^ (static_cast<std::uint64_t>(chart) * 0x9E3779B97F4A7C15ULL);
         };
         for (std::size_t v = 0; v < region.size(); ++v) {
             if (not region[v]) {
@@ -7723,19 +7835,21 @@ private:
                                std::min({uv[t[0]][1], uv[t[1]][1], uv[t[2]][1]})};
                 const Point hi{std::max({uv[t[0]][0], uv[t[1]][0], uv[t[2]][0]}),
                                std::max({uv[t[0]][1], uv[t[1]][1], uv[t[2]][1]})};
-                const auto [x0, y0] = key(lo);
-                const auto [x1, y1] = key(hi);
+                const auto chart = layout.face_chart(f);
+                const auto [x0, y0] = key(lo, chart);
+                const auto [x1, y1] = key(hi, chart);
                 for (auto x = x0; x <= x1; ++x) {
                     for (auto y = y0; y <= y1; ++y) {
-                        faceGrid[hash(x, y)].push_back(f);
+                        faceGrid[hash(x, y, chart)].push_back(f);
                     }
                 }
             }
         }
         std::vector<std::size_t> overlapping;
         for (const auto& [v, pl] : planes) {
-            const auto [x, y] = key(uv[v]);
-            const auto it = faceGrid.find(hash(x, y));
+            const auto chart = layout.vertex_chart[v];
+            const auto [x, y] = key(uv[v], chart);
+            const auto it = faceGrid.find(hash(x, y, chart));
             if (it == faceGrid.end()) {
                 continue;
             }

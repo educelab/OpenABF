@@ -101,7 +101,7 @@ public:
 
     /**
      * @brief Set the gap to open between overlapping sides, as a fraction of
-     * the layout's mean boundary edge length
+     * the mean boundary edge length of the chart it applies to
      *
      * @throws std::invalid_argument if not positive
      */
@@ -136,7 +136,7 @@ public:
 
     /**
      * @brief Set how far to look for the facing side of an overlap, as a
-     * multiple of the layout's mean boundary edge length
+     * multiple of the mean boundary edge length of the chart it applies to
      *
      * Must be larger than the deepest overlap to be repaired.
      *
@@ -257,9 +257,15 @@ private:
         RepairResult result;
         auto layout = dl::ExtractLayout(mesh);
         auto& uv = layout.uv;
-        const auto h = layout.mean_boundary_edge();
+        // Lengths are in units of each chart's own mean boundary edge
+        const auto hs = layout.chart_boundary_edges();
+        auto h = [&](std::size_t v) { return hs[layout.vertex_chart[v]]; };
         auto hits = dl::FindCrossings(layout);
-        if (hits.empty() or not(h > T(0))) {
+        bool degenerate{false};
+        for (const auto& hit : hits) {
+            degenerate = degenerate or not(hs[layout.segments[hit.first].chart] > T(0));
+        }
+        if (hits.empty() or degenerate) {
             result.success = hits.empty();
             result.crossings = hits.size();
             return result;
@@ -268,11 +274,10 @@ private:
         const auto orig = uv;
         const auto sign = layout.chart_orientations();
         const auto adj = dl::BuildAdjacency(layout);
-        const auto margin = margin_ * h;
 
-        auto planes = find_planes(layout, adj, hits, h, sign);
+        auto planes = find_planes(layout, adj, hits, hs, sign);
         auto slack = [&](std::size_t v, const Plane& pl) {
-            return dot(sub(uv[v], pl.origin), pl.normal) - T(0.5) * margin;
+            return dot(sub(uv[v], pl.origin), pl.normal) - T(0.5) * margin_ * h(v);
         };
 
         std::vector<std::size_t> seeds;
@@ -300,7 +305,7 @@ private:
                     continue;
                 }
                 // Aim a little past the line so the vertex settles behind it
-                const auto push = std::max(T(0), T(0.25) * margin - s);
+                const auto push = std::max(T(0), T(0.25) * margin_ * h(v) - s);
                 targets.emplace_back(
                     v, Point{uv[v][0] + push * pl.normal[0], uv[v][1] + push * pl.normal[1]});
                 if (not isSeed[v]) {
@@ -341,9 +346,9 @@ private:
             return result;
         }
 
-        const auto tol = std::max(T(1e-6), T(100) * std::numeric_limits<T>::epsilon()) * h;
+        const auto tol = std::max(T(1e-6), T(100) * std::numeric_limits<T>::epsilon());
         for (auto v : patch.free) {
-            if (std::hypot(uv[v][0] - orig[v][0], uv[v][1] - orig[v][1]) > tol) {
+            if (std::hypot(uv[v][0] - orig[v][0], uv[v][1] - orig[v][1]) > tol * h(v)) {
                 result.moved_vertices.push_back(v);
             } else {
                 uv[v] = orig[v];
@@ -358,13 +363,17 @@ private:
      * the facing stretch of boundary, with its own inward normal.
      */
     auto find_planes(const detail::layout::Layout<T>& layout, const detail::layout::Adjacency& adj,
-                     const std::vector<std::pair<std::size_t, std::size_t>>& hits, T h,
-                     const std::vector<T>& signs) const -> std::map<std::size_t, Plane>
+                     const std::vector<std::pair<std::size_t, std::size_t>>& hits,
+                     const std::vector<T>& hs, const std::vector<T>& signs) const
+        -> std::map<std::size_t, Plane>
     {
         namespace dl = detail::layout;
         const auto& uv = layout.uv;
         const auto& segs = layout.segments;
-        const auto radius = search_radius_ * h;
+        auto radii = hs;
+        for (auto& r : radii) {
+            r *= search_radius_;
+        }
 
         // Unit normal of a boundary segment, pointing into the mesh
         auto segment_normal = [&](std::size_t si) -> Point {
@@ -387,15 +396,15 @@ private:
 
         // Closest facing segment within the search radius
         std::map<std::size_t, Plane> planes;
-        const dl::SegmentGrid<T> grid(uv, segs, dl::AllSegments(layout), radius);
+        const dl::ChartGrids<T> grid(uv, segs, dl::AllSegments(layout), radii);
         for (std::size_t own = 0; own < segs.size(); ++own) {
             const auto v = segs[own].a;
             const auto n = vertex_normal(own);
-            auto best = radius;
+            auto best = radii[segs[own].chart];
             Point bestPoint{};
             bool found{false};
-            grid.for_each_near(uv[v], [&](std::size_t si) {
-                if (segs[si].chart != segs[own].chart or layout.loop_distance(own, si) <= 2 or
+            grid.for_each_near(segs[own].chart, uv[v], [&](std::size_t si) {
+                if (layout.loop_distance(own, si) <= 2 or
                     layout.loop_distance(own, layout.next_segment(si)) <= 2 or
                     dot(n, segment_normal(si)) > kFacing) {
                     return;
@@ -428,15 +437,18 @@ private:
         const auto region = dl::GrowPatch(adj, candidates, rings);
         std::vector<char> faceSeen(layout.faces.size(), 0);
         std::unordered_map<std::uint64_t, std::vector<std::size_t>> faceGrid;
-        const auto cell = T(2) * h;
-        auto key = [&](const Point& p) {
+        // Cells are sized per chart. Charts may share a hash key, which only
+        // costs a few extra candidates.
+        auto key = [&](const Point& p, std::size_t chart) {
+            const auto cell = T(2) * hs[chart];
             const auto x = static_cast<std::int64_t>(std::floor(p[0] / cell));
             const auto y = static_cast<std::int64_t>(std::floor(p[1] / cell));
             return std::pair{x, y};
         };
-        auto hash = [](std::int64_t x, std::int64_t y) {
-            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
-                   static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
+        auto hash = [](std::int64_t x, std::int64_t y, std::size_t chart) {
+            const auto xy = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
+            return xy ^ (static_cast<std::uint64_t>(chart) * 0x9E3779B97F4A7C15ULL);
         };
         for (std::size_t v = 0; v < region.size(); ++v) {
             if (not region[v]) {
@@ -453,19 +465,21 @@ private:
                                std::min({uv[t[0]][1], uv[t[1]][1], uv[t[2]][1]})};
                 const Point hi{std::max({uv[t[0]][0], uv[t[1]][0], uv[t[2]][0]}),
                                std::max({uv[t[0]][1], uv[t[1]][1], uv[t[2]][1]})};
-                const auto [x0, y0] = key(lo);
-                const auto [x1, y1] = key(hi);
+                const auto chart = layout.face_chart(f);
+                const auto [x0, y0] = key(lo, chart);
+                const auto [x1, y1] = key(hi, chart);
                 for (auto x = x0; x <= x1; ++x) {
                     for (auto y = y0; y <= y1; ++y) {
-                        faceGrid[hash(x, y)].push_back(f);
+                        faceGrid[hash(x, y, chart)].push_back(f);
                     }
                 }
             }
         }
         std::vector<std::size_t> overlapping;
         for (const auto& [v, pl] : planes) {
-            const auto [x, y] = key(uv[v]);
-            const auto it = faceGrid.find(hash(x, y));
+            const auto chart = layout.vertex_chart[v];
+            const auto [x, y] = key(uv[v], chart);
+            const auto it = faceGrid.find(hash(x, y, chart));
             if (it == faceGrid.end()) {
                 continue;
             }

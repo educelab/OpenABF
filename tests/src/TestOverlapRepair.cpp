@@ -1,5 +1,6 @@
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -32,11 +33,18 @@ auto OverlappingCrack() -> typename MeshType::Pointer
     return mesh;
 }
 
-/** The overlapping crack with a second chart lying across it */
-auto OverlappingCrackWith(bool mirror) -> Mesh::Pointer
+/**
+ * The overlapping crack with a second chart lying across it. `scale` sets the
+ * second chart's resolution relative to the crack's.
+ */
+auto OverlappingCrackWith(bool mirror, double scale = 1.0) -> Mesh::Pointer
 {
     auto mesh = OverlappingCrack<Mesh>();
-    AppendGrid(mesh, 4, 2.5f, 3.5f, mirror);
+    const auto first = AppendGrid(mesh, 4, 0.f, 0.f, mirror);
+    for (auto v = first; v < mesh->num_vertices(); ++v) {
+        mesh->vertex(v)->pos[0] = 2.5 + scale * mesh->vertex(v)->pos[0];
+        mesh->vertex(v)->pos[1] = 3.5 + scale * mesh->vertex(v)->pos[1];
+    }
     return mesh;
 }
 
@@ -181,29 +189,55 @@ TEST(OverlapRepair, OverlapBetweenChartsIsIgnored)
 }
 
 // A chart lying across the overlap isn't moved and doesn't change the repair,
-// beyond its boundary edges shifting the mesh-wide mean edge length a little
+// whatever its resolution
 TEST(OverlapRepair, RepairLeavesOtherChartsAlone)
 {
     auto alone = OverlappingCrack<Mesh>();
     ASSERT_TRUE(OverlapRepair<double>::Compute(alone).success);
     const auto expected = Positions(alone);
 
-    for (const bool mirror : {false, true}) {
-        auto mesh = OverlappingCrackWith(mirror);
+    for (const auto& [mirror, scale] : {std::pair{false, 1.0}, std::pair{true, 1.0},
+                                        std::pair{false, 100.0}, std::pair{true, 0.01}}) {
+        auto mesh = OverlappingCrackWith(mirror, scale);
         const auto first = alone->num_vertices();
         const auto before = Positions(mesh);
         const auto result = OverlapRepair<double>::Compute(mesh);
         EXPECT_TRUE(result.success);
         const auto after = Positions(mesh);
         for (std::size_t v = 0; v < first; ++v) {
-            EXPECT_NEAR(after[v][0], expected[v][0], 1e-3);
-            EXPECT_NEAR(after[v][1], expected[v][1], 1e-3);
+            EXPECT_NEAR(after[v][0], expected[v][0], 1e-9);
+            EXPECT_NEAR(after[v][1], expected[v][1], 1e-9);
         }
         for (std::size_t v = first; v < after.size(); ++v) {
             EXPECT_EQ(after[v], before[v]);
         }
         EXPECT_TRUE(CheckInjectivity(mesh).is_injective());
-        EXPECT_TRUE(RepairOverlaps(OverlappingCrackWith(mirror)).success());
+        EXPECT_TRUE(RepairOverlaps(OverlappingCrackWith(mirror, scale)).success());
+    }
+}
+
+// Distances are measured in each chart's own edge lengths, so a much finer
+// chart is repaired the same way as it would be at any other size
+TEST(OverlapRepair, FineChartBesideCoarseChartIsRepairedAtItsOwnScale)
+{
+    auto alone = OverlappingCrack<Mesh>();
+    ASSERT_TRUE(RepairOverlaps(alone).success());
+    const auto expected = Positions(alone);
+
+    const double scale{0.01};
+    auto mesh = OverlappingCrack<Mesh>();
+    for (const auto& v : mesh->vertices()) {
+        v->pos[0] *= scale;
+        v->pos[1] *= scale;
+    }
+    AppendGrid(mesh, 6, 20.f, 0.f);
+    ASSERT_FALSE(CheckInjectivity(mesh).is_injective());
+    EXPECT_TRUE(RepairOverlaps(mesh).success());
+    EXPECT_TRUE(CheckInjectivity(mesh).is_injective());
+    const auto after = Positions(mesh);
+    for (std::size_t v = 0; v < expected.size(); ++v) {
+        EXPECT_NEAR(after[v][0] / scale, expected[v][0], 1e-3);
+        EXPECT_NEAR(after[v][1] / scale, expected[v][1], 1e-3);
     }
 }
 

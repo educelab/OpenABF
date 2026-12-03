@@ -252,8 +252,8 @@ TEST(BarrierRelaxation, PatchEnergyGradientMatchesFiniteDifference)
     auto layout = dl::ExtractLayout(mesh);
     const auto lips = LipVertices(rows, cols, crackRow, crackLen);
     const auto isFree = dl::GrowPatch(layout, lips, 2);
-    const double eps = 0.5 * layout.mean_boundary_edge();
-    dr::Problem<double> problem(layout, reference, isFree, eps, 1.0);
+    const double eps = 0.5 * layout.chart_boundary_edges()[0];
+    dr::Problem<double> problem(layout, reference, isFree, {eps}, 1.0);
     ASSERT_GT(problem.free_vertices().size(), lips.size());
     ASSERT_LT(problem.free_vertices().size(), layout.uv.size());
 
@@ -416,20 +416,30 @@ TEST(BarrierRelaxation, PatchDoesNotCrossBoundaryOutsideIt)
     }
 }
 
-// Charts are relaxed independently: one may lie on another and wind the
-// other way
+// Charts are relaxed independently: one may lie on another, wind the other
+// way and have a very different resolution
 TEST(BarrierRelaxation, ChartsDoNotInteract)
 {
-    for (const bool mirror : {false, true}) {
+    for (const auto& [mirror, scale] : {std::pair{false, 1.0}, std::pair{true, 1.0},
+                                        std::pair{false, 100.0}, std::pair{true, 0.01}}) {
         auto mesh = ConstructGrid<Mesh>(6, 6);
-        const auto first = AppendGrid(mesh, 5, 0.5f, 0.5f, mirror);
+        const auto first = AppendGrid(mesh, 5, 0.f, 0.f, mirror);
+        for (auto v = first; v < mesh->num_vertices(); ++v) {
+            mesh->vertex(v)->pos[0] = 0.5 + scale * mesh->vertex(v)->pos[0];
+            mesh->vertex(v)->pos[1] = 0.5 + scale * mesh->vertex(v)->pos[1];
+        }
         const auto reference = CaptureReferenceShapes(mesh);
         const auto rest = Positions(mesh);
         mesh->vertex(14)->pos[0] += 0.3;
-        mesh->vertex(first + 12)->pos[1] += 0.3;
+        mesh->vertex(first + 12)->pos[1] += 0.3 * scale;
         const auto result = BarrierRelaxation<double>::Compute(mesh, reference);
         EXPECT_LT(result.final_energy, result.initial_energy);
-        EXPECT_LT(MaxDistance(Positions(mesh), rest), 0.05);
+        const auto after = Positions(mesh);
+        for (std::size_t v = 0; v < after.size(); ++v) {
+            const auto unit = v < first ? 1.0 : scale;
+            EXPECT_LT(std::hypot(after[v][0] - rest[v][0], after[v][1] - rest[v][1]), 0.05 * unit)
+                << "vertex " << v << " at scale " << scale;
+        }
     }
 }
 
