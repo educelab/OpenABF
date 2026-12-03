@@ -208,6 +208,8 @@ faces that straddle the patch edge.
 - A larger patch lowers distortion everywhere but costs time roughly in
   proportion. Default rings stays 60.
 - The 3000-step cap is reached below ε = 0.25h.
+- Confirmed 2026-12-03 from side-by-side plots: fade is clearly worth having,
+  and ε = 0.25h looks the same as 0.5h apart from the thinner slit.
 
 ### Final w55_s00 result (5.3)
 `openabf_example_repair_overlap w55_s00.obj out.obj 20514 7587`, Release

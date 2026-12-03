@@ -2,7 +2,7 @@
   "id": "F12",
   "title": "Detect and repair UV overlap (injectivity check, local repair, barrier relaxation)",
   "type": "feature",
-  "status": "in_progress",
+  "status": "complete",
   "github_issue": "https://github.com/educelab/OpenABF/issues/105",
   "created": "2026-11-30",
   "updated": "2026-12-03",
