@@ -7,14 +7,19 @@
   "created": "2026-11-30",
   "updated": "2026-12-03",
   "current_phase": 2,
-  "current_task": "2.1",
+  "current_task": "2.4",
   "phases": {
     "total": 6,
     "completed": 2
   },
   "tasks": {
     "total": 25,
-    "completed": 7
+    "completed": 10
   },
-  "commits": []
+  "commits": [
+    "d139cc7: docs(conductor): Add F12 track and Phase 1 design decisions (#105)",
+    "6835db5: test: Add overlapping-layout mesh fixtures (F12)",
+    "1ba5d31: test: Add failing tests for CheckInjectivity (F12)",
+    "d5cc7df: feat: Add CheckInjectivity for flipped faces and boundary crossings (F12)"
+  ]
 }

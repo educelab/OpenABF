@@ -25,21 +25,21 @@ has the guarantee and repair hands off to it. Tests come first in every phase
           check, such as hole loops being inside the outer loop
 
 ## Phase 2: Injectivity checker
-- [ ] 2.1 Test fixtures in `tests/src/Utils.hpp`. Each is a flattened grid
+- [x] 2.1 Test fixtures in `tests/src/Utils.hpp`. Each is a flattened grid
           with its UVs set by hand:
   - a clean layout
   - one flipped face
   - a crack whose two sides overlap
   - a strip bent past 360° so its ends overlap
   - a chart with a hole
-- [ ] 2.2 Failing tests:
+- [x] 2.2 Failing tests:
   - flip count
   - crossing count and the segment pairs involved
   - adjacent segments that share an endpoint are not counted
   - collinear or touching segments that don't cross are not counted
   - degenerate (zero-area) faces are counted separately
   - float and double
-- [ ] 2.3 Implement the boundary loops, segment grid hash and exact crossing
+- [x] 2.3 Implement the boundary loops, segment grid hash and exact crossing
           test, and add the result to the public header
 - [ ] 2.4 Phase checkpoint: ctest, examples, API review
 
