@@ -194,11 +194,15 @@ struct PackOptions {
     bool normalize{false};
 
     /**
-     * @brief Target shelf width; overrides the `sqrt(total area)` heuristic
+     * @brief Optional target shelf width
      *
-     * Charts wrap to a new shelf when a row would exceed this width. If unset,
-     * the width defaults to `sqrt(sum of per-chart bounding-box areas)`, which
-     * yields a roughly square atlas. Must be positive when set.
+     * By default, each chart goes on the current shelf or a new one, whichever
+     * gives the padded atlas a smaller longest side. Ties favor the smaller
+     * area, then the current shelf.
+     *
+     * When set, a chart wraps only if its right edge (before the trailing
+     * gutter) would exceed this width on a nonempty shelf. A wider chart
+     * starts its own shelf. The supplied width must be positive.
      */
     std::optional<T> target_width{};
 
@@ -342,26 +346,9 @@ auto PackCharts(
     std::sort(order.begin(), order.end(),
               [&](std::size_t a, std::size_t b) { return height[a] > height[b]; });
 
-    // Target shelf width: caller override, else sqrt(sum of padded chart areas)
-    // for a roughly square atlas.
+    // Shelves start at the perimeter inset. Compare the two possible placements
+    // in constant time per chart, including the far gutters in both extents.
     const T pad = opts.padding;
-    T targetWidth;
-    if (opts.target_width) {
-        targetWidth = *opts.target_width;
-    } else {
-        auto areaSum = T(0);
-        for (std::size_t i = 0; i < n; ++i) {
-            areaSum += (width[i] + pad) * (height[i] + pad);
-        }
-        targetWidth = std::sqrt(areaSum);
-    }
-
-    // Shelf layout. Charts are placed left-to-right; a row wraps to a new shelf
-    // once it would exceed targetWidth (a chart wider than targetWidth still
-    // gets placed alone at the start of a shelf). The cursor starts at `pad`
-    // and wraps back to `pad`, so every chart is inset by at least `pad` from
-    // the atlas's lower corner; the atlas's lower corner itself stays at the
-    // origin.
     std::vector<T> offsetX(n);
     std::vector<T> offsetY(n);
     auto cursorX = pad;
@@ -371,8 +358,21 @@ auto PackCharts(
     auto placedMinY = std::numeric_limits<T>::max();
     auto placedMaxX = std::numeric_limits<T>::lowest();
     auto placedMaxY = std::numeric_limits<T>::lowest();
+    const auto shouldWrap = [&](std::size_t i) {
+        if (opts.target_width) {
+            return cursorX + width[i] > *opts.target_width;
+        }
+        const auto cost = [&](T x, T y) {
+            const auto w = std::max(placedMaxX, x + width[i]) + pad;
+            const auto h = std::max(placedMaxY, y + height[i]) + pad;
+            // For equal longest sides, comparing the shorter sides orders
+            // the areas without risking overflow in a product.
+            return std::pair{std::max(w, h), std::min(w, h)};
+        };
+        return cost(pad, cursorY + (shelfHeight + pad)) < cost(cursorX, cursorY);
+    };
     for (const auto i : order) {
-        if (cursorX > pad and cursorX + width[i] > targetWidth) {
+        if (cursorX > pad and shouldWrap(i)) {
             cursorX = pad;
             cursorY += shelfHeight + pad;
             shelfHeight = T(0);
