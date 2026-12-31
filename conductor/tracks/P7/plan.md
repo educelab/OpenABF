@@ -44,7 +44,21 @@ produces so the improvement is measurable.
 - [ ] Measured pre-change extents recorded below.
 
 ### Phase 1 results
-_(to be filled in: per-case current vs. expected extents)_
+Measured with Clang 22.1.8 and Eigen 3.4.0. Extents include perimeter padding.
+
+| Charts | Padding | Before | After |
+| --- | ---: | --- | --- |
+| Two 1 × 2 | 0.1 | 1.2 × 4.3 | 2.3 × 2.2 |
+| Three 1 × 2 | 0.1 | 2.3 × 4.3 | 3.4 × 2.2 |
+| Three 1 × 3 | 0 | 3 × 3 | 3 × 3 |
+| Three 1 × 3 | 0.25 | 2.75 × 6.75 | 4 × 3.5 |
+| Four unit squares | 0 / 0.5 | 2 × 2 / 3.5 × 3.5 | 2 × 2 / 3.5 × 3.5 |
+| Six unit squares | 0 / 0.5 | 2 × 3 / 3.5 × 5 | 3 × 3 / 5 × 5 |
+| Nine unit squares | 0 / 0.5 | 3 × 3 / 5 × 5 | 4 × 3 / 6.5 × 5 |
+
+The greedy decision can miss a globally better layout, as with nine unit
+squares. The five-chart perimeter test still uses two shelves. Both explicit
+width tests passed before and after the change.
 
 ## Phase 2: Squareness-based wrap
 - [ ] 2.1 In `PackCharts` (`include/OpenABF/ChartPacking.hpp`), add a local
@@ -100,7 +114,9 @@ _(to be filled in: per-case current vs. expected extents)_
       and refresh the `Updated` date.
 
 ### Phase 4 results
-_(to be filled in: MultiChartFlatten extent before/after)_
+`MultiChartFlatten` reported `[0, 0] -> [0.27907, 1]` before the change and
+`[0, 0] -> [1, 0.956522]` after it. Both header configurations gave the same
+result.
 
 ## Final Verification
 - [ ] All spec acceptance criteria met.
