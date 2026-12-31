@@ -23,13 +23,13 @@ produces so the improvement is measurable.
       `tests/src/TestChartPacking.cpp`: two 1 × 2 charts,
       `minimize_bounding_box = false`, `padding = 0.1`, no `target_width`; expect
       extent 2.3 × 2.2. (Currently 1.2 × 4.3.)
-- [ ] 1.2 Add `DefaultWrapKeepsAtlasRoughlySquare`: chart sets where near-square is
-      achievable (4, 6, and 9 unit charts; `padding = 0` and `padding = 0.5`);
-      assert `max(W, H) / min(W, H)` is within a tight bound. Excludes counts
-      (e.g. 2 identical squares) where no layout beats aspect 2.
-- [ ] 1.3 Add `DefaultWrapPaddingDoesNotForceEarlyWrap`: for a set of identical
-      charts, the charts-per-shelf count with `padding > 0` matches the
-      `padding = 0` count.
+- [ ] 1.2 Add `DefaultWrapPacksUnitSquaresTightly`: assert the extents for 4, 6, 9,
+      and 100 unit charts (`padding = 0` and `padding = 0.5`) as 2 × 2, 3 × 2,
+      3 × 3, and 10 × 10 charts. Do not assert aspect ratio alone; it accepts
+      layouts with empty space.
+- [ ] 1.3 Add `DefaultWrapPaddingDoesNotForceEarlyWrap` (three 1 × 3 charts stay on
+      one shelf at padding 0 and 0.25) and `DefaultWrapMatchesBruteForce` (mixed
+      sizes, n ≤ 8, compared with every order-preserving shelf layout).
 - [ ] 1.4 Add `ExplicitTargetWidthWrapsAtGivenWidth`: pins the override path's wrap
       case (the existing `PaddingSeparatesChartsInSingleRow` only pins the
       no-wrap case), and `OversizedChartPlacedAloneOnShelf`: a chart wider than
@@ -46,16 +46,14 @@ produces so the improvement is measurable.
 ### Phase 1 results
 _(to be filled in: per-case current vs. expected extents)_
 
-## Phase 2: Squareness-based wrap
-- [ ] 2.1 In `PackCharts` (`include/OpenABF/ChartPacking.hpp`), add a local
-      lexicographic cost on `(max(W, H), W * H)` and compute the stay/wrap
-      candidate extents from `cursorX`, `cursorY`, `shelfHeight`, `atlasMaxX`,
-      `atlasMaxY` as in the spec.
-- [ ] 2.2 Replace the default wrap test with `cursorX > pad and cost(stay) >
-      cost(wrap)`; keep the `cursorX > pad` empty-shelf guard so oversized charts
-      are still placed alone. Strict `>` so ties keep the chart on the shelf.
+## Phase 2: Shelf-width search
+- [ ] 2.1 In `PackCharts` (`include/OpenABF/ChartPacking.hpp`), add a local pass
+      that measures the padded extent of the layout for a given width limit, using
+      the same wrap test as the final loop.
+- [ ] 2.2 Bisect for the smallest square that fits, then for the narrowest limit
+      with the same longest side, as in the spec. Prefer the wider limit on ties.
 - [ ] 2.3 Keep `opts.target_width` as an outright override on its existing
-      `cursorX + width[i] > targetWidth` test; delete the now-dead
+      `cursorX + width[i] > targetWidth` test; delete the
       `sqrt(Σ (w+pad)(h+pad))` `areaSum` loop from the default path.
 - [ ] 2.4 Run `ctest` — Phase 1 tests 1.1–1.3 now pass, 1.4 still passes, and all
       pre-existing `ChartPacking` tests pass **unmodified**.
@@ -71,10 +69,10 @@ _(to be filled in: per-case current vs. expected extents)_
 
 ## Phase 3: Documentation and single header
 - [ ] 3.1 Rewrite the `PackOptions::target_width` Doxygen: no `sqrt(total area)`
-      default; describe the squareness-based wrap when unset, and the override's
+      default; describe the searched shelf width when unset, and the override's
       exact semantics (unpadded right edge vs. the given width).
 - [ ] 3.2 Review the `PackCharts` shelf-layout comment block and `@par Complexity`
-      — describe the new decision and confirm `O(n log n)` still holds.
+      — describe the width search and its cost.
 - [ ] 3.3 `git clang-format` on changed files, re-stage.
 - [ ] 3.4 Regenerate the amalgamated header:
       `python3 thirdparty/amalgamate/amalgamate.py -c single_include.json -s .`
@@ -105,7 +103,7 @@ _(to be filled in: MultiChartFlatten extent before/after)_
 ## Final Verification
 - [ ] All spec acceptance criteria met.
 - [ ] `ctest` fully green; new tests cover the default heuristic (the gap #104
-      identified), the padding-independence of shelf occupancy, and both
+      identified), the brute-force comparison, and both
       `target_width` override paths.
 - [ ] `git clang-format` clean; single header regenerated and committed.
 - [ ] Docs updated with no new warnings; example output verified.

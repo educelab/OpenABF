@@ -11,9 +11,8 @@ bug — but it wastes atlas area, and at low chart counts a single premature wra
 turns a would-be square atlas into a narrow column. Introduced with F2 (#18,
 PR #99).
 
-Fix by removing the estimate/measurement mismatch entirely: wrap when wrapping
-leaves the running atlas extent closer to square than staying on the current
-shelf, rather than when a row would exceed an estimated width. An explicit
+Fix by replacing the estimated width with a search: choose the single shelf width
+whose *finished*, padded atlas has the smallest longest side. An explicit
 `opts.target_width` continues to override with today's semantics.
 
 ## Problem description
@@ -66,35 +65,32 @@ by `1 / max(atlasW, atlasH)`. For the two-chart example above the atlas occupies
 side-by-side layout fills `5.06 / 5.29` = 96% of its square. The effect is worst
 at 2–4 charts and shrinks as chart count grows and rows fill.
 
-## Approach — wrap on squareness
-Replace the fixed-width wrap test in the default path with a greedy comparison of
-the two candidate atlas extents at each placement, and drop the now-unused
-sqrt-area estimate. At the decision point for chart `i` the loop already holds
-`cursorX`, `cursorY`, `shelfHeight`, `atlasMaxX`, and `atlasMaxY`, so both
-candidates are O(1):
+## Approach — search for the best shelf width
+In the default path, minimize `(max(W, H), W * H)` lexicographically over the
+finished padded atlas, across all shelf layouts that keep the descending-height
+chart order. The longest side comes first because it is what `normalize` divides
+by and what a square texture pays for.
 
-```cpp
-// stay on this shelf
-const T stayW = std::max(atlasMaxX, cursorX + width[i]) + pad;
-const T stayH = std::max(atlasMaxY, cursorY + height[i]) + pad;
-// wrap to a new shelf
-const T wrapY = cursorY + shelfHeight + pad;
-const T wrapW = std::max(atlasMaxX, pad + width[i]) + pad;
-const T wrapH = std::max(atlasMaxY, wrapY + height[i]) + pad;
-if (cursorX > pad and cost(stayW, stayH) > cost(wrapW, wrapH)) { /* wrap */ }
-```
+This has an exact, cheap solution:
 
-`cost` is lexicographic on `(max(W, H), W * H)`: minimize the side of the
-enclosing square first — the quantity `normalize` divides by and the one a square
-texture pays for — then break ties toward the smaller total extent. Strict `>`
-means an exact tie keeps the chart on the current shelf, so the layout prefers
-fewer shelves and stays deterministic for identical inputs.
+1. For a given width limit, filling each shelf as far as possible gives the
+   minimum height for this chart order, and widening the limit never increases
+   that height.
+2. "Does the layout fit in an S × S square?" is therefore monotone in S, so
+   bisect on the limit to find the smallest S.
+3. For the area tie-break, also bisect for the narrowest limit whose height still
+   fits in S. Use it only if its area is strictly smaller; an exact tie keeps the
+   wider limit, so the layout prefers fewer shelves.
 
-The existing `cursorX > pad` guard is retained, so an empty shelf never wraps and
-a chart wider than any sensible row is still placed alone at a shelf start.
-Charts are still visited in descending-height order, so `height[i] <= shelfHeight`
-for every non-first chart on a shelf and `stayH` reduces to the current
-`atlasMaxY + pad` in practice; the `std::max` is kept for clarity and safety.
+Every candidate is measured with the real gutters, using the same wrap test and
+arithmetic as the final layout, so no estimate/measurement mismatch remains. The
+existing loop then wraps at the chosen width, whether searched or explicit.
+
+**Superseded approach.** This spec originally compared the running atlas extent
+for staying on the shelf against wrapping, chart by chart. Review of PR #110
+showed that this closes early shelves while the atlas is still small: 100 unit
+squares pack to 13 × 13 instead of 10 × 10, and every random set of 50 or more
+charts tested came out larger than with the original heuristic.
 
 Expected extents (`minimize_bounding_box = false`, `normalize = false`):
 
@@ -103,23 +99,27 @@ Expected extents (`minimize_bounding_box = false`, `normalize = false`):
 | 2 × (1 × 2) | 0.1 | 1.2 × 4.3 | 2.3 × 2.2 |
 | 3 × (1 × 2) | 0.1 | 2.3 × 4.3 | 3.4 × 2.2 |
 | 4 × (1 × 1) | 0.5 | 3.5 × 3.5 | 3.5 × 3.5 (unchanged) |
+| 6 × (1 × 1) | 0 | 2 × 3 | 3 × 2 |
+| 9 × (1 × 1) | 0 | 3 × 3 | 3 × 3 (unchanged) |
+| 100 × (1 × 1) | 0.1 | 10 × 13.3 | 11.1 × 11.1 |
 
 ## Acceptance Criteria
-- [ ] With no `opts.target_width`, the wrap decision is made on squareness of the
-      running atlas extent; the `sqrt(Σ (w+pad)(h+pad))` estimate is removed from
-      the default path, so no estimate/measurement padding mismatch remains.
+- [ ] With no `opts.target_width`, the layout minimizes the longest side, then the
+      area, of the finished padded atlas over all shelf layouts that keep the
+      descending-height order. The `sqrt(Σ (w+pad)(h+pad))` estimate is removed.
+- [ ] A test compares the default layout with a brute-force search over every
+      order-preserving shelf layout, for mixed chart sizes (n ≤ 8), with and
+      without padding.
 - [ ] Two 1 × 2 charts with `padding = 0.1` pack side by side to a 2.3 × 2.2
       extent (regression test for the reported case), and
       `examples/src/MultiChartFlatten.cpp` reports a near-square normalized
       extent instead of `[0, 0] -> [0.27907, 1]`.
-- [ ] A test asserts the **default** heuristic's atlas aspect ratio on chart sets
-      where near-square is achievable (e.g. 4, 6, and 9 unit charts, with and
-      without padding), closing the gap noted in #104 that the existing
-      pinned-extent tests set `target_width` and therefore do not constrain the
-      heuristic.
-- [ ] Adding padding does not change how many charts land on a shelf for a set of
-      identical charts (relative to `padding = 0`) — the specific symptom of the
-      mismatch.
+- [ ] A test asserts the **default** layout's extents for 4, 6, 9, and 100 unit
+      charts, with and without padding: 2 × 2, 3 × 2, 3 × 3, and 10 × 10 charts.
+      Aspect ratio alone is not enough, since it does not detect empty space.
+- [ ] Padding never causes a wrap that makes the finished atlas worse. It may
+      still change the charts per shelf: four 1 × 2 charts fit best on one shelf
+      at padding 0 (by tie-break) but on two at padding 0.1.
 - [ ] An explicit `opts.target_width` still wraps exactly as documented today
       (both the no-wrap and wrap cases are pinned by tests), and a chart wider
       than the target is still placed alone at the start of a shelf rather than
@@ -127,15 +127,15 @@ Expected extents (`minimize_bounding_box = false`, `normalize = false`):
 - [ ] All existing `ChartPacking` tests pass unmodified, including
       `PaddingSeparatesChartsInSingleRow` and `PaddingSurroundsChartsAtPerimeter`;
       `PaddingSurroundsChartsAtPerimeter` is confirmed to still span ≥ 2 shelves
-      under the new decision (its comment states it exercises multiple shelves) —
+      under the new layout (its comment states it exercises multiple shelves) —
       if the new layout puts its 5 charts in one row, the chart set is adjusted so
       the multi-shelf perimeter margins remain covered.
 - [ ] `PackOptions::target_width` Doxygen no longer documents a `sqrt(total area)`
-      default and instead describes the squareness-based wrap and the override's
+      default and instead describes the searched shelf width and the override's
       exact (unpadded right edge vs. `target_width`) semantics; `padding` docs
       remain accurate.
-- [ ] `PackCharts`'s documented `O(n log n)` complexity is unchanged (the new test
-      is O(1) per chart).
+- [ ] `PackCharts`'s `@par Complexity` docs cover the width search: each pass is
+      `O(n)`, and the number of passes is bounded by the scalar type's precision.
 - [ ] `git clang-format` clean; single header regenerated via
       `thirdparty/amalgamate/amalgamate.py`.
 
@@ -144,7 +144,7 @@ Expected extents (`minimize_bounding_box = false`, `normalize = false`):
   the unpadded right edge against the given width; only its documentation is
   clarified).
 - Direction 1 from #104 (repairing the sqrt-area estimate's gutter budget) — the
-  squareness test removes the need for a width estimate at all.
+  width search measures real extents, so no estimate is needed.
 - Replacing shelf packing with skyline/MaxRects-style placement, or changing the
   descending-height chart ordering.
 - Packing-efficiency or fill-ratio reporting in the examples or benchmarks.
