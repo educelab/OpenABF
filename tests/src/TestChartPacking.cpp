@@ -330,6 +330,98 @@ TEST(ChartPacking, PackingPreservesFaceOrientation)
     }
 }
 
+TEST(ChartPacking, DefaultWrapPacksTallChartPairSideBySide)
+{
+    std::vector<Mesh::Pointer> charts{MakeRectChart(1.f, 2.f), MakeRectChart(1.f, 2.f)};
+    PackOptions<float> opts;
+    opts.minimize_bounding_box = false;
+    opts.padding = 0.1f;
+    const auto extent = PackCharts<Mesh>(charts, opts);
+
+    EXPECT_NEAR(extent.max[0], 2.3f, 1e-4f);
+    EXPECT_NEAR(extent.max[1], 2.2f, 1e-4f);
+}
+
+TEST(ChartPacking, DefaultWrapKeepsAtlasRoughlySquare)
+{
+    for (const auto count : {4, 6, 9}) {
+        for (const auto pad : {0.f, 0.5f}) {
+            std::vector<Mesh::Pointer> charts;
+            for (int i = 0; i < count; ++i) {
+                charts.push_back(MakeRectChart(1.f, 1.f));
+            }
+            PackOptions<float> opts;
+            opts.padding = pad;
+            const auto extent = PackCharts<Mesh>(charts, opts);
+            const auto w = extent.max[0];
+            const auto h = extent.max[1];
+            EXPECT_LE(std::max(w, h) / std::min(w, h), 4.f / 3.f)
+                << count << " charts, padding " << pad;
+        }
+    }
+}
+
+TEST(ChartPacking, DefaultWrapPaddingDoesNotForceEarlyWrap)
+{
+    // Three 1 x 3 charts fill a square without padding. They still belong on one shelf with
+    // gutters.
+    for (const auto pad : {0.f, 0.25f}) {
+        std::vector<Mesh::Pointer> charts{MakeRectChart(1.f, 3.f), MakeRectChart(1.f, 3.f),
+                                          MakeRectChart(1.f, 3.f)};
+        PackOptions<float> opts;
+        opts.minimize_bounding_box = false;
+        opts.padding = pad;
+        PackCharts<Mesh>(charts, opts);
+        for (const auto& chart : charts) {
+            EXPECT_FLOAT_EQ(ChartBBox(chart).miny, pad);
+        }
+    }
+}
+
+TEST(ChartPacking, DefaultWrapBreaksTiesByAreaThenKeepsShelf)
+{
+    PackOptions<float> opts;
+    opts.minimize_bounding_box = false;
+    // Both layouts need a 4.5 square. Wrapping takes 2.5 x 4.5 instead of 4.5 x 3.
+    std::vector<Mesh::Pointer> charts{MakeRectChart(2.f, 3.f), MakeRectChart(2.5f, 1.5f)};
+    const auto wrapped = PackCharts<Mesh>(charts, opts);
+    EXPECT_FLOAT_EQ(wrapped.max[0], 2.5f);
+    EXPECT_FLOAT_EQ(wrapped.max[1], 4.5f);
+
+    charts = {MakeRectChart(1.f, 1.f), MakeRectChart(1.f, 1.f)};
+    const auto tied = PackCharts<Mesh>(charts, opts);
+    EXPECT_FLOAT_EQ(tied.max[0], 2.f);
+    EXPECT_FLOAT_EQ(tied.max[1], 1.f);
+}
+
+TEST(ChartPacking, ExplicitTargetWidthWrapsAtGivenWidth)
+{
+    // The second chart's right edge is at 2.5, before the trailing gutter.
+    for (const auto target : {2.5f, std::nextafter(2.5f, 0.f)}) {
+        std::vector<Mesh::Pointer> charts{MakeRectChart(1.f, 2.f), MakeRectChart(1.f, 2.f)};
+        PackOptions<float> opts;
+        opts.minimize_bounding_box = false;
+        opts.padding = 0.25f;
+        opts.target_width = target;
+        const auto extent = PackCharts<Mesh>(charts, opts);
+        EXPECT_FLOAT_EQ(extent.max[0], target == 2.5f ? 2.75f : 1.5f);
+        EXPECT_FLOAT_EQ(extent.max[1], target == 2.5f ? 2.5f : 4.75f);
+    }
+}
+
+TEST(ChartPacking, OversizedChartPlacedAloneOnShelf)
+{
+    std::vector<Mesh::Pointer> charts{MakeRectChart(2.f, 3.f), MakeRectChart(1.f, 1.f)};
+    PackOptions<float> opts;
+    opts.minimize_bounding_box = false;
+    opts.target_width = 1.5f;
+    opts.padding = 0.25f;
+    PackCharts<Mesh>(charts, opts);
+
+    EXPECT_FLOAT_EQ(ChartBBox(charts[0]).miny, 0.25f);
+    EXPECT_FLOAT_EQ(ChartBBox(charts[1]).miny, 3.5f);
+}
+
 TEST(ChartPacking, TargetWidthWrapsCharts)
 {
     // Four 1x1 charts against a target width of 2.5: two fit per shelf, so the
